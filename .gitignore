@@ -1,0 +1,10 @@
+.blood/
+blood_tutor
+bridge/__pycache__/
+__pycache__/
+PROGRESS.md
+PROGRESS_BLOOD.md
+.DS_Store
+convex_cards.json
+gen_convex.py
+patch2.py

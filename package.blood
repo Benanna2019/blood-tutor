@@ -1,0 +1,10 @@
+Package {
+    name: "blood_tutor"
+    entry: "blood_tutor.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "tui", source: .Blood, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {}
+}

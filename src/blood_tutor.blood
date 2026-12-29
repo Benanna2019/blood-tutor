@@ -1,0 +1,1557 @@
+namespace blood_tutor;
+
+pub const APP_VERSION: str = "2.3.0"
+
+/// Version line printed by `blood-tutor version`, `-v`, `-V`, and `--version`.
+pub fn version_text() -> str {
+    "blood-tutor ${APP_VERSION}"
+}
+
+/// Status bar message shown when `v` is pressed in Normal mode.
+pub fn version_status_text() -> str {
+    "blood-tutor v${APP_VERSION} (Blood Socratic Tutor TUI)"
+}
+
+/// True when a CLI argument asks for the version instead of launching the TUI.
+pub fn is_version_arg(a: str) -> bool {
+    a == "--version" || a == "-v" || a == "-V" || a == "version"
+}
+
+/// Application messages routed from TUI widgets.
+@derive(std.Eq, std.Show, Copy)
+pub enum Msg {
+    Noop,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum UiMode {
+    Normal,
+    Edit,
+    Ask,
+}
+
+/// Complete mutable state preserved across frames (pure Storable data, no OS handles).
+pub struct AppState {
+    home_dir: str,
+    convex_url: str,
+    cards: Vec<Card>,
+    active_idx: u64 = 0u64,
+    progress: ProgressStore,
+    editor: CodeEditor,
+    test_res: TestRunResult,
+    dialogue: Vec<DialogueTurn>,
+    mode: UiMode = UiMode.Normal,
+    ask: AskInput,
+    chat_scroll: u64 = 0u64,
+    focus_chat: bool = false,
+    status_note: str = "Ready. Press 'e' to edit inline, 't' to test, 'a' to ask tutor, 'h' for hint.",
+    spinner_frame: u64 = 0u64,
+    // Async blood test state
+    testing: bool = false,
+    test_started_ns: u64 = 0u64,
+    test_elapsed_ms: u64 = 0u64,
+    // Async streaming tutor state
+    tutor_streaming: bool = false,
+    tutor_started_ns: u64 = 0u64,
+    tutor_elapsed_ms: u64 = 0u64,
+    tutor_received_deltas: bool = false,
+    tutor_turn_idx: u64 = 0u64,
+    tutor_line_buf: std.bytes.Bytes,
+    // Event-loop triggers
+    want_start_test: bool = false,
+    want_start_tutor: bool = false,
+    want_tutor_question: str = "",
+    want_tutor_hint: bool = false,
+    want_cancel_jobs: bool = false,
+    // Trinkey LED feedback
+    led_frames: Vec<TrinkeyFrame>,
+    led_note: str = "",
+    led_port: str = "",
+    pending_edit_external: bool = false,
+    pending_quit: bool = false,
+}
+
+/// Builds the Blood crimson/ember dark theme matching blood-lang.org.
+pub fn blood_theme(depth: terminal.ColorDepth) -> tui.Theme {
+    if !(depth is terminal.ColorDepth.Truecolor) {
+        return tui.Theme.dark(depth)
+    }
+    let crimson = tui.Color.hex(0xE63946u32)
+    let ember = tui.Color.hex(0xF4A261u32)
+    let bone = tui.Color.hex(0xF2E9E4u32)
+    let muted = tui.Color.hex(0xA3959Cu32)
+    let faint = tui.Color.hex(0x6D5D65u32)
+    let emerald = tui.Color.hex(0x52B788u32)
+    let danger = tui.Color.hex(0xFF5C6Cu32)
+    tui.Theme {
+        sunken: tui.Color.hex(0x0D0A0Bu32),
+        base: tui.Color.hex(0x141012u32),
+        raised: tui.Color.hex(0x1E171Au32),
+        overlay: tui.Color.hex(0x251C20u32),
+        selected: tui.Color.hex(0x3D161Du32),
+        text: tui.InkPen { foreground: bone, attributes: 0u16 },
+        title: tui.InkPen { foreground: crimson, attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: muted, attributes: 0u16 },
+        faint: tui.InkPen { foreground: faint, attributes: 0u16 },
+        accent: tui.InkPen { foreground: crimson, attributes: ui.tokens.ATTR_BOLD },
+        link: tui.InkPen { foreground: ember, attributes: 0u16 },
+        ok: tui.InkPen { foreground: emerald, attributes: ui.tokens.ATTR_BOLD },
+        warn: tui.InkPen { foreground: ember, attributes: ui.tokens.ATTR_BOLD },
+        danger: tui.InkPen { foreground: danger, attributes: ui.tokens.ATTR_BOLD },
+        border: tui.Color.hex(0x4E3B42u32),
+        border_focus: crimson,
+        depth,
+        mode: ui.tokens.Theme.Dark,
+    }
+}
+
+/// Renders an ASCII mastery progress bar like "[###-------] 3/10 mastered".
+pub fn mastery_bar(mastered: u64, total: u64) -> str {
+    let width = 10u64
+    let filled = if total == 0u64 { 0u64 } else { (mastered * width) / total }
+    let bar = std.bytes.Bytes.new()
+    bar.push_str("[")
+    for i in 0..width {
+        if i < filled {
+            bar.push_str("#")
+        } else {
+            bar.push_str("-")
+        }
+    }
+    bar.push_str("] ${mastered}/${total} mastered")
+    bar.into_str_lossy()
+}
+
+/// Formats milliseconds as tenths of a second like "1.4s".
+pub fn format_elapsed_s(ms: u64) -> str {
+    let secs = ms / 1000u64
+    let tenths = (ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+priv fn str_range(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(clamped_end - start)
+    b.push_str_range(s, start, clamped_end - start)
+    b.into_str_lossy()
+}
+
+/// Wraps a string into lines of at most max_cols cells for clean pane rendering.
+pub fn wrap_text_lines(text: str, max_cols: u64) -> Vec<str> {
+    let limit = if max_cols < 12u64 { 12u64 } else { max_cols }
+    let out = Vec.new<str>()
+    let raw_lines = std.text.lines(text)
+    let rn = raw_lines.len()
+    for li in 0..rn {
+        let line = raw_lines[li]
+        if line.len() == 0 {
+            out.push("")
+        } else {
+            let pos = 0u64
+            let ln = line.len()
+            while pos < ln {
+                let br = ui.tokens.wrap_break(line, pos, ln, limit)
+                if br.next <= pos {
+                    out.push(str_range(line, pos, ln))
+                    break
+                }
+                out.push(str_range(line, pos, br.end))
+                pos = br.next
+            }
+        }
+    }
+    out
+}
+
+priv fn estimate_chat_lines(dialogue: [DialogueTurn], wrap_w: u64) -> u64 {
+    let total = 0u64
+    let n = dialogue.len()
+    for i in 0..n {
+        let wl = wrap_text_lines(dialogue[i].text, wrap_w)
+        total = total + 2u64 + wl.len()
+    }
+    total
+}
+
+priv fn auto_scroll_chat_bottom(mut s: AppState, right_w: u64, view_h: u64) {
+    let wrap_w = if right_w > 6u64 { right_w - 6u64 } else { 20u64 }
+    let total = estimate_chat_lines(s.dialogue.view_of(), wrap_w)
+    let vh = if view_h > 8u64 { view_h - 8u64 } else { 6u64 }
+    if total > vh {
+        s.chat_scroll = total - vh
+    } else {
+        s.chat_scroll = 0u64
+    }
+}
+
+priv fn load_active_card(mut s: AppState) needs { std.sys.Fs } {
+    let card = s.cards[s.active_idx]
+    let code = read_card_code(s.home_dir, card)
+    s.editor = CodeEditor.from_text(code)
+    s.test_res = TestRunResult.not_run()
+    s.led_frames = Vec.new<TrinkeyFrame>()
+    s.led_note = ""
+    s.chat_scroll = 0u64
+    s.mode = UiMode.Normal
+    s.want_cancel_jobs = true
+    s.dialogue = Vec.new<DialogueTurn>()
+    s.dialogue.push(DialogueTurn {
+        role: "tutor",
+        text: card.opening_question.clone(),
+    })
+    s.status_note = "Loaded ${card.id}. Press 'e' to edit inline, 't' to test, 'a' to ask, 'h' for hint."
+}
+
+priv fn save_editor_buffer(mut s: AppState) -> bool needs { std.sys.Fs } {
+    let card = s.cards[s.active_idx]
+    let code = s.editor.to_text()
+    let ok = save_card_code(s.home_dir, card, code)
+    if ok {
+        s.editor.dirty = false
+    }
+    ok
+}
+
+priv fn apply_test_result(mut s: AppState, move res: TestRunResult) needs { std.sys.Fs, std.sys.Process } {
+    let card = s.cards[s.active_idx]
+    let passed_all = res.ok && res.passed > 0u64
+    s.progress.record_run(card.id, passed_all, res.passed, res.failed + res.refused)
+    let prog_path = "${s.home_dir}/progress.json"
+    let _ = save_progress(prog_path, s.progress)
+    let sync_msg = if s.convex_url.len() > 0 {
+        let sm = sync_convex_push(s.convex_url, s.progress)
+        " | ${sm}"
+    } else {
+        ""
+    }
+    if passed_all {
+        s.status_note = "Mastered ${card.id}! Press 'n' for the next card.${sync_msg}"
+        s.dialogue.push(DialogueTurn {
+            role: "system",
+            text: "All tests passed (${res.passed}/${res.picked}). Card marked mastered.",
+        })
+    } else {
+        s.status_note = "${res.summary}${sync_msg}"
+    }
+    s.test_res = res
+    s.testing = false
+}
+
+/// Applies one parsed StreamEvent to the active streaming tutor dialogue turn.
+priv fn apply_tutor_stream_event(mut s: AppState, move ev: StreamEvent) {
+    if s.tutor_turn_idx >= s.dialogue.len() {
+        return
+    }
+    match move ev {
+        StreamEvent.Delta { text } => {
+            s.tutor_received_deltas = true
+            let cur = s.dialogue[s.tutor_turn_idx].text
+            s.dialogue[s.tutor_turn_idx].text = "${cur}${text}"
+        },
+        StreamEvent.FinalText { text } => {
+            if !s.tutor_received_deltas {
+                s.dialogue[s.tutor_turn_idx].text = text
+            }
+        },
+        StreamEvent.ErrorText { text } => {
+            let cur = s.dialogue[s.tutor_turn_idx].text
+            if cur.len() == 0 {
+                s.dialogue[s.tutor_turn_idx].text = "Tutor error: ${text}"
+            } else {
+                s.dialogue[s.tutor_turn_idx].text = "${cur}\n[Error: ${text}]"
+            }
+        },
+        StreamEvent.Ignore => (),
+    }
+}
+
+/// Extracts all complete newline-delimited lines from buf, keeping any trailing partial line in buf.
+/// Uses (start, end) indices for to_str_range and falls back to lossy UTF-8 if a line has invalid bytes.
+pub fn drain_ndjson_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let n = buf.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if buf.view_of()[i] == 10u8 {
+            let end = if i > start && buf.view_of()[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = if end <= start {
+                ""
+            } else {
+                try {
+                    buf.to_str_range(start, end)?
+                } catch {
+                    _ => std.text.from_utf8_lossy(buf.view_range(start, end)),
+                }
+            }
+            lines.push(line)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start > 0u64 {
+        let rem = std.bytes.Bytes.new()
+        if start < n {
+            rem.push_bytes(buf.view_range(start, n))
+        }
+        buf = rem
+    }
+    lines
+}
+
+/// Extracts and processes all complete newline-delimited lines from s.tutor_line_buf.
+priv fn drain_tutor_stream_lines(mut s: AppState) -> bool {
+    let any = false
+    let lines = drain_ndjson_lines(mut s.tutor_line_buf)
+    let ln = lines.len()
+    for i in 0..ln {
+        let ev = parse_claude_stream_line(lines[i])
+        if !(ev is StreamEvent.Ignore) {
+            apply_tutor_stream_event(mut s, move ev)
+            any = true
+        }
+    }
+    any
+}
+
+/// Inner text width of the Ask box for a terminal `cols` wide.
+/// The main split row has 1 cell of padding on each side plus a 1 cell gap, and the two
+/// panes split the rest 55/45 with rounding. The right pane loses 2 border + 2 padding cells,
+/// and the Ask box loses another 2 border + 2 padding cells. One more cell is reserved so the
+/// cursor block at the end of a full line always fits without clipping the last character.
+pub fn ask_box_inner_width(cols: u64) -> u64 {
+    let avail = if cols > 3u64 { cols - 3u64 } else { 1u64 }
+    let left_outer = (avail * 55u64 + 50u64) / 100u64
+    let right_outer = if avail > left_outer { avail - left_outer } else { 1u64 }
+    if right_outer > 9u64 { right_outer - 9u64 } else { 8u64 }
+}
+
+/// Returns `text` padded with spaces to `width` cells so stale glyphs from an earlier frame
+/// (such as the placeholder) are painted over.
+pub fn pad_cells(move text: str, width: u64) -> str {
+    let w = std.text.str_width(text)
+    if w >= width { return text }
+    let out = text.clone()
+    let i = w
+    while i < width {
+        out = "${out} "
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn draw_app(mut s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let card = s.cards[s.active_idx]
+    let total = s.cards.len()
+    let mastered = mastered_in_deck(s.progress, s.cards.view_of())
+    let is_done = s.progress.is_mastered(card.id)
+    let attempts = s.progress.attempts_for(card.id)
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let left_w = if cols > 40u64 { (cols * 55u64) / 100u64 } else { 22u64 }
+    let right_w = if cols > left_w + 2u64 { cols - left_w - 2u64 } else { 20u64 }
+    let code_view_h = if rows > 16u64 { (rows - 12u64) * 55u64 / 100u64 } else { 6u64 }
+    let code_inner_w = if left_w > 11u64 { left_w - 11u64 } else { 12u64 }
+    let (code_vlines, code_cur_vrow) = build_visual_lines(s.editor, code_inner_w)
+    if s.mode == UiMode.Edit {
+        s.editor.ensure_visual_visible(code_cur_vrow, code_view_h)
+    }
+
+    let spin = tui.kit.spinner_glyph(s.spinner_frame, tui.kit.SpinnerStyle.Braille)
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.sunken) { v =>
+        // Top Header Bar
+        v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
+            v.text(deck_title(card), foreground: th.title.foreground, bold: true)
+            v.text("v${APP_VERSION}", foreground: th.faint.foreground)
+            match s.mode {
+                UiMode.Normal => v.badge(" NORMAL ", tui.Style { foreground: th.text.foreground, background: th.overlay, bold: true }),
+                UiMode.Edit => v.badge(" EDIT ", tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true }),
+                UiMode.Ask => v.badge(" ASK ", tui.Style { foreground: th.sunken, background: th.warn.foreground, bold: true }),
+            }
+            let num = s.active_idx + 1u64
+            let idx_label = "[${num}/${total}] ${card.title}"
+            v.text(idx_label, foreground: th.text.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            let mbar = mastery_bar(mastered, total)
+            let meta = "${card.track} L${card.level} | ${mbar}"
+            v.text(meta, foreground: th.warn.foreground)
+        }
+
+        // Main Split Row
+        v.row_keyed("main", width: .Fill, height: .Fill, gap: 1, padding: tui.Insets { top: 0, right: 1, bottom: 0, left: 1 }) { v =>
+            // Left Pane: Prompt + Inline Code Editor + Live Test Results
+            let left_border = if s.mode == UiMode.Edit || (!s.focus_chat && s.mode == UiMode.Normal) { th.border_focus } else { th.border }
+            v.col_keyed("left", width: .FillWeight { weight: 55u8 }, height: .Fill, gap: 0, background: th.base, border: .Rounded, border_color: left_border, padding: .x(1)) { v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text("EXERCISE", foreground: th.accent.foreground, bold: true)
+                    if is_done {
+                        v.badge(" MASTERED ", tui.Style { foreground: th.sunken, background: th.ok.foreground, bold: true })
+                    } else {
+                        v.badge(" IN PROGRESS ", tui.Style { foreground: th.sunken, background: th.warn.foreground, bold: true })
+                    }
+                    v.spacer(.Fill, .fixed(1))
+                    v.text("attempts: ${attempts}", foreground: th.quiet.foreground)
+                }
+
+                let prompt_lines = wrap_text_lines(card.prompt, if left_w > 6u64 { left_w - 6u64 } else { 20u64 })
+                let pn = prompt_lines.len()
+                for i in 0..pn {
+                    v.text(prompt_lines[i], foreground: th.text.foreground)
+                }
+
+                v.divider(foreground: th.border, border: .Single)
+
+                // Inline Code Editor Header
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    let dirty_mark = if s.editor.dirty { "*" } else { "" }
+                    v.text("${code_pane_label(card)}: ${card.pkg_name}.blood${dirty_mark}", foreground: th.link.foreground, bold: true)
+                    if s.mode == UiMode.Edit {
+                        let ln1 = s.editor.row + 1u64
+                        let col1 = s.editor.col + 1u64
+                        v.badge(" EDITING Ln ${ln1}, Col ${col1} ", tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
+                    }
+                    v.spacer(.Fill, .fixed(1))
+                    if s.mode == UiMode.Edit {
+                        v.text("Ctrl-S save | Ctrl-R test | Esc done", foreground: th.warn.foreground)
+                    } else {
+                        v.text("press 'e' to edit inline", foreground: th.quiet.foreground)
+                    }
+                }
+
+                // Inline Code Viewport (soft-wrapped + VS Code-style Blood syntax highlighting)
+                let num_st = tui.Style { foreground: th.faint.foreground }
+                let cur_line_num_st = tui.Style { foreground: th.accent.foreground, bold: true }
+                v.scroll("code_scroll", width: .Fill, height: .FillWeight { weight: 58u8 }, offset_y: s.editor.scroll_y.to_u32()) { v =>
+                    let vn = code_vlines.len()
+                    for vi in 0..vn {
+                        let vl = code_vlines[vi]
+                        let ln_num = vl.logical_row + 1u64
+                        let prefix = if !vl.is_first {
+                            "   | "
+                        } else if ln_num < 10u64 {
+                            " ${ln_num} | "
+                        } else {
+                            "${ln_num} | "
+                        }
+                        let p_st = if s.mode == UiMode.Edit && vl.logical_row == s.editor.row && vl.is_first { cur_line_num_st } else { num_st }
+                        let tokens = tokenize_blood_line(s.editor.lines[vl.logical_row])
+                        let show_cur = s.mode == UiMode.Edit && vi == code_cur_vrow
+                        emit_highlighted_code_row(mut v, prefix, p_st, tokens.view_of(), vl, show_cur, s.editor.col, th.clone(), th.base)
+                    }
+                }
+
+                v.divider(foreground: th.border, border: .Single)
+
+                // Live Test Results Panel
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text(if is_convex_card(card) { "ANSWER CHECK" } else { "BLOOD TEST" }, foreground: th.accent.foreground, bold: true)
+                    if s.testing {
+                        let el = format_elapsed_s(s.test_elapsed_ms)
+                        v.badge(" ${spin} TESTING ${el} ", tui.Style { foreground: th.sunken, background: th.warn.foreground, bold: true })
+                    } else if !s.test_res.ran {
+                        v.badge(" IDLE ", tui.Style { foreground: th.text.foreground, background: th.raised })
+                    } else if s.test_res.ok {
+                        v.badge(" PASS ", tui.Style { foreground: th.sunken, background: th.ok.foreground, bold: true })
+                    } else if s.test_res.refused > 0u64 {
+                        v.badge(" REFUSED ", tui.Style { foreground: th.sunken, background: th.danger.foreground, bold: true })
+                    } else {
+                        v.badge(" FAIL ", tui.Style { foreground: th.sunken, background: th.danger.foreground, bold: true })
+                    }
+                    v.spacer(.Fill, .fixed(1))
+                    if s.testing {
+                        let el = format_elapsed_s(s.test_elapsed_ms)
+                        v.text("Running blood test... (${el})", foreground: th.warn.foreground)
+                    } else {
+                        let scol = if s.test_res.ok { th.ok.foreground } else if s.test_res.ran { th.danger.foreground } else { th.quiet.foreground }
+                        v.text_untrusted(s.test_res.summary, foreground: scol)
+                    }
+                }
+
+                v.scroll("test_scroll", width: .Fill, height: .FillWeight { weight: 42u8 }) { v =>
+                    if s.testing {
+                        let el = format_elapsed_s(s.test_elapsed_ms)
+                        v.text("${spin} Compiling and running tests (${el})... You can keep editing or reading hints.", foreground: th.warn.foreground)
+                    } else {
+                        let tcn = s.test_res.cases.len()
+                        for i in 0..tcn {
+                            let tc = s.test_res.cases[i]
+                            let mark = if tc.passed { "[PASS] " } else { "[FAIL] " }
+                            let col = if tc.passed { th.ok.foreground } else { th.danger.foreground }
+                            v.text_untrusted("${mark}${tc.name} (${tc.detail})", foreground: col)
+                        }
+                        let dn = s.test_res.diagnostics.len()
+                        for i in 0..dn {
+                            let dlines = wrap_text_lines(s.test_res.diagnostics[i], if left_w > 6u64 { left_w - 6u64 } else { 20u64 })
+                            let dln = dlines.len()
+                            for j in 0..dln {
+                                v.text_untrusted(dlines[j], foreground: th.warn.foreground)
+                            }
+                        }
+                        if s.led_note.len() > 0u64 || s.led_frames.len() > 0u64 {
+                            v.divider(foreground: th.border, border: .Single)
+                            v.text("TRINKEY LEDS", foreground: th.accent.foreground, bold: true)
+                            let fn_ = s.led_frames.len()
+                            let first = if fn_ > 8u64 { fn_ - 8u64 } else { 0u64 }
+                            for fi in first..fn_ {
+                                let f = s.led_frames[fi]
+                                let label = "frame ${fi + 1u64} "
+                                v.row(width: .Fill, height: .fixed(1), gap: 0) { v =>
+                                    v.text(label, foreground: th.quiet.foreground)
+                                    v.text("    ", background: preview_color(f.r0, f.g0, f.b0))
+                                    v.text(" ")
+                                    v.text("    ", background: preview_color(f.r1, f.g1, f.b1))
+                                    v.text(" ")
+                                    v.text("    ", background: preview_color(f.r2, f.g2, f.b2))
+                                    v.text(" ")
+                                    v.text("    ", background: preview_color(f.r3, f.g3, f.b3))
+                                    let hx0 = pixel_hex(f.r0, f.g0, f.b0)
+                                    let hx1 = pixel_hex(f.r1, f.g1, f.b1)
+                                    let hx2 = pixel_hex(f.r2, f.g2, f.b2)
+                                    let hx3 = pixel_hex(f.r3, f.g3, f.b3)
+                                    v.text("  ${hx0} ${hx1} ${hx2} ${hx3}", foreground: th.faint.foreground)
+                                }
+                            }
+                            if s.led_note.len() > 0u64 {
+                                v.text_untrusted(s.led_note, foreground: th.quiet.foreground)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Pane: Socratic Tutor Dialogue + Streaming Indicator + Input Box
+            let right_border = if s.focus_chat || s.mode == UiMode.Ask { th.border_focus } else { th.border }
+            v.col_keyed("right", width: .FillWeight { weight: 45u8 }, height: .Fill, gap: 0, background: th.base, border: .Rounded, border_color: right_border, padding: .x(1)) { v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text("SOCRATIC TUTOR", foreground: th.accent.foreground, bold: true)
+                    v.spacer(.Fill, .fixed(1))
+                    if s.tutor_streaming {
+                        let el = format_elapsed_s(s.tutor_elapsed_ms)
+                        v.badge(" ${spin} RESPONDING ${el} ", tui.Style { foreground: th.sunken, background: th.warn.foreground, bold: true })
+                    } else if s.mode == UiMode.Ask {
+                        v.badge(" ASKING ", tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
+                    } else {
+                        v.text("live stream", foreground: th.quiet.foreground)
+                    }
+                }
+                v.divider(foreground: th.border, border: .Single)
+
+                v.scroll("chat_scroll", width: .Fill, height: .Fill, offset_y: s.chat_scroll.to_u32()) { v =>
+                    let wrap_w = if right_w > 6u64 { right_w - 6u64 } else { 20u64 }
+                    let hn = s.dialogue.len()
+                    for i in 0..hn {
+                        let turn = s.dialogue[i]
+                        let is_live = s.tutor_streaming && i == s.tutor_turn_idx
+                        let label = if is_live {
+                            "TUTOR (${spin} streaming):"
+                        } else if turn.role == "tutor" {
+                            "TUTOR:"
+                        } else if turn.role == "you" {
+                            "YOU:"
+                        } else {
+                            "SYSTEM:"
+                        }
+                        let lcol = if is_live {
+                            th.warn.foreground
+                        } else if turn.role == "tutor" {
+                            th.accent.foreground
+                        } else if turn.role == "you" {
+                            th.link.foreground
+                        } else {
+                            th.ok.foreground
+                        }
+                        v.text(label, foreground: lcol, bold: true)
+                        if is_live && turn.text.len() == 0 {
+                            let el = format_elapsed_s(s.tutor_elapsed_ms)
+                            v.text("  ${spin} Tutor is responding... (${el})", foreground: th.warn.foreground)
+                        } else {
+                            let md_lines = parse_markdown_lines(turn.text)
+                            let mn = md_lines.len()
+                            let bullet_st = tui.Style { foreground: th.accent.foreground, bold: true }
+                            let indent_st = tui.Style { foreground: th.faint.foreground }
+                            let code_gutter_st = tui.Style { foreground: th.faint.foreground, background: th.raised }
+                            let body_w = if wrap_w > 4u64 { wrap_w - 4u64 } else { 12u64 }
+                            for mi in 0..mn {
+                                let ml = md_lines[mi]
+                                match ml.kind {
+                                    MdLineKind.Blank => v.text("", foreground: th.faint.foreground),
+                                    MdLineKind.Heading => {
+                                        let hlines = wrap_text_lines(ml.text, body_w)
+                                        let hln = hlines.len()
+                                        for hi in 0..hln {
+                                            v.text_untrusted("  ${hlines[hi]}", foreground: th.warn.foreground, bold: true)
+                                        }
+                                    },
+                                    MdLineKind.Bullet => {
+                                        let blines = wrap_text_lines(ml.text, body_w)
+                                        let bln = blines.len()
+                                        for bi in 0..bln {
+                                            let pfx = if bi == 0u64 { "  • " } else { "    " }
+                                            let pst = if bi == 0u64 { bullet_st } else { indent_st }
+                                            emit_markdown_inline_row(mut v, pfx, pst, blines[bi], th.clone())
+                                        }
+                                    },
+                                    MdLineKind.CodeBlock => {
+                                        let clines = wrap_code_line(0u64, ml.text, body_w)
+                                        let tokens = tokenize_blood_line(ml.text)
+                                        let cln = clines.len()
+                                        for ci in 0..cln {
+                                            emit_highlighted_code_row(mut v, "  ", code_gutter_st, tokens.view_of(), clines[ci], false, 0u64, th.clone(), th.raised)
+                                        }
+                                    },
+                                    MdLineKind.Text => {
+                                        let tlines = wrap_text_lines(ml.text, body_w)
+                                        let tln = tlines.len()
+                                        for ti in 0..tln {
+                                            emit_markdown_inline_row(mut v, "  ", indent_st, tlines[ti], th.clone())
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        v.text("", foreground: th.faint.foreground)
+                    }
+                }
+
+                if s.mode == UiMode.Ask {
+                    let ask_inner_w = ask_box_inner_width(cols)
+                    let ask_pad_w = ask_inner_w + 1u64
+                    let (ask_vlines, ask_cur_vrow, ask_local_col, ask_rows) = s.ask.wrapped_layout(ask_inner_w)
+                    s.ask.ensure_visible(ask_cur_vrow, ask_rows)
+                    let ask_box_h = (ask_rows + 2u64).to_u16()
+                    let ask_text_st = tui.Style { foreground: th.text.foreground }
+                    let ask_cur_st = tui.Style { foreground: th.sunken, background: th.warn.foreground, bold: true }
+                    let ask_ph_st = tui.Style { foreground: th.faint.foreground }
+                    v.divider(foreground: th.border_focus, border: .Single)
+                    v.text("Ask tutor (Enter send, Ctrl-J newline, Esc cancel):", foreground: th.warn.foreground)
+                    v.col_keyed("ask_box", width: .Fill, height: .fixed(ask_box_h), background: th.sunken, border: .Rounded, border_color: th.border_focus, padding: .x(1)) { v =>
+                        v.scroll("ask_scroll", width: .Fill, height: .Fill, scrollbar: false, offset_y: s.ask.scroll_y.to_u32()) { v =>
+                            if s.ask.text.len() == 0u64 {
+                                v.rich { v =>
+                                    v.span(" ", ask_cur_st)
+                                    v.span(pad_cells("Type your question or answer...", ask_inner_w), ask_ph_st)
+                                }
+                            } else {
+                                let avn = ask_vlines.len()
+                                for avi in 0..avn {
+                                    let avl = ask_vlines[avi]
+                                    if avi == ask_cur_vrow {
+                                        let (before, cur_ch, after) = split_line_at_cursor(avl.text, ask_local_col)
+                                        v.rich { v =>
+                                            if before.len() > 0 {
+                                                v.span(terminal.sanitize(before), ask_text_st)
+                                            }
+                                            v.span(terminal.sanitize(cur_ch), ask_cur_st)
+                                            if after.len() > 0 {
+                                                v.span(terminal.sanitize(after), ask_text_st)
+                                            }
+                                            let used_w = std.text.str_width(before) + std.text.str_width(cur_ch) + std.text.str_width(after)
+                                            if used_w < ask_pad_w {
+                                                v.span(pad_cells("", ask_pad_w - used_w), ask_text_st)
+                                            }
+                                        }
+                                    } else {
+                                        v.text_untrusted(pad_cells(avl.text, ask_pad_w), foreground: th.text.foreground)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status Line
+        v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
+            v.text_untrusted(s.status_note, foreground: th.quiet.foreground)
+        }
+
+        // Context-aware Keybinding Bar
+        let hints = Vec.new<tui.kit.KeyHint>()
+        if s.mode == UiMode.Edit {
+            hints.push(tui.kit.KeyHint { key: "Ctrl-S", label: "Save" })
+            hints.push(tui.kit.KeyHint { key: "Ctrl-R", label: "Save & Test" })
+            hints.push(tui.kit.KeyHint { key: "Esc", label: "Save & Normal" })
+            hints.push(tui.kit.KeyHint { key: "Tab", label: "4 spaces" })
+            hints.push(tui.kit.KeyHint { key: "Arrows", label: "Move" })
+            hints.push(tui.kit.KeyHint { key: "Ctrl-A/E", label: "Home/End" })
+        } else if s.mode == UiMode.Ask {
+            hints.push(tui.kit.KeyHint { key: "Enter", label: "Send" })
+            hints.push(tui.kit.KeyHint { key: "Ctrl-J", label: "Newline" })
+            hints.push(tui.kit.KeyHint { key: "Esc", label: "Cancel" })
+        } else {
+            hints.push(tui.kit.KeyHint { key: "e/i", label: "Edit" })
+            hints.push(tui.kit.KeyHint { key: "t", label: "Test" })
+            hints.push(tui.kit.KeyHint { key: "a", label: "Ask" })
+            hints.push(tui.kit.KeyHint { key: "h", label: "Hint" })
+            hints.push(tui.kit.KeyHint { key: "n/p", label: "Next/Prev" })
+            hints.push(tui.kit.KeyHint { key: "j/k", label: "Scroll" })
+            hints.push(tui.kit.KeyHint { key: "Tab", label: "Pane" })
+            hints.push(tui.kit.KeyHint { key: "r", label: "Reset" })
+            hints.push(tui.kit.KeyHint { key: "E", label: "$$EDITOR" })
+            hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+priv fn is_ctrl_c_ev(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & tui.engine.KEY_MOD_MASK
+        if m == terminal.MOD_CTRL && (code == 99u32 || code == 67u32 || code == 3u32) {
+            return true
+        }
+        if m == 0u8 && code == 3u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_event(mut s: AppState, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if is_ctrl_c_ev(ev) {
+        s.pending_quit = true
+        return tui.Action.Quit
+    }
+    if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        if kind == terminal.KEY_RELEASE {
+            return tui.Action.None
+        }
+        let m = mods & tui.engine.KEY_MOD_MASK
+
+        // 1. Inline EDIT MODE
+        if s.mode == UiMode.Edit {
+            let act = s.editor.handle_key(code, mods)
+            match act {
+                EditorAction.Exit => {
+                    let _ = save_editor_buffer(mut s)
+                    s.mode = UiMode.Normal
+                    s.status_note = "Saved and returned to NORMAL mode. Press 't' to test or 'e' to keep editing."
+                    return tui.Action.Redraw
+                },
+                EditorAction.Save => {
+                    if save_editor_buffer(mut s) {
+                        s.status_note = "Saved ${s.cards[s.active_idx].pkg_name}.blood."
+                    } else {
+                        s.status_note = "Error: failed to save file."
+                    }
+                    return tui.Action.Redraw
+                },
+                EditorAction.SaveAndTest => {
+                    let _ = save_editor_buffer(mut s)
+                    s.want_start_test = true
+                    s.status_note = "Saved. Starting blood test..."
+                    return tui.Action.Redraw
+                },
+                EditorAction.Changed => return tui.Action.Redraw,
+                EditorAction.None => return tui.Action.None,
+            }
+        }
+
+        // 2. ASK MODE (auto-expanding multi-line AskInput)
+        if s.mode == UiMode.Ask {
+            let act = s.ask.handle_key(code, mods)
+            match act {
+                AskAction.Cancel => {
+                    s.mode = UiMode.Normal
+                    s.ask.clear()
+                    s.status_note = "Cancelled ask."
+                    return tui.Action.Redraw
+                },
+                AskAction.Submit => {
+                    let q = std.text.trim(s.ask.text)
+                    s.mode = UiMode.Normal
+                    s.ask.clear()
+                    if q.len() > 0 {
+                        s.want_start_tutor = true
+                        s.want_tutor_question = q
+                        s.want_tutor_hint = false
+                        s.status_note = "Sending question to Socratic Tutor..."
+                    } else {
+                        s.status_note = "Empty question ignored."
+                    }
+                    return tui.Action.Redraw
+                },
+                AskAction.Changed => return tui.Action.Redraw,
+                AskAction.None => return tui.Action.None,
+            }
+        }
+
+        // 3. NORMAL MODE
+        // Shift+E opens external $EDITOR as an optional fallback
+        if (code == 'E' && (m == 0u8 || m == terminal.MOD_SHIFT)) {
+            let _ = save_editor_buffer(mut s)
+            s.pending_edit_external = true
+            return tui.Action.Quit
+        }
+
+        if m == 0u8 {
+            if code == 'q' || code == 'Q' || code == terminal.KEY_ESCAPE {
+                if s.editor.dirty {
+                    let _ = save_editor_buffer(mut s)
+                }
+                s.pending_quit = true
+                return tui.Action.Quit
+            }
+            if code == 'e' || code == 'i' {
+                s.mode = UiMode.Edit
+                s.focus_chat = false
+                s.status_note = "EDIT mode: type code directly. Ctrl-S save, Ctrl-R save & test, Esc normal."
+                return tui.Action.Redraw
+            }
+            if code == 't' || code == 'T' {
+                if s.editor.dirty {
+                    let _ = save_editor_buffer(mut s)
+                }
+                s.want_start_test = true
+                s.status_note = "Starting blood test..."
+                return tui.Action.Redraw
+            }
+            if code == 'v' {
+                s.status_note = version_status_text()
+                return tui.Action.Redraw
+            }
+            if code == 'a' || code == 'A' {
+                s.mode = UiMode.Ask
+                s.ask.clear()
+                s.status_note = "Ask mode: type your question (wraps & expands). Enter sends, Ctrl-J newline, Esc cancels."
+                return tui.Action.Redraw
+            }
+            if code == 'h' || code == 'H' {
+                s.want_start_tutor = true
+                s.want_tutor_question = ""
+                s.want_tutor_hint = true
+                s.status_note = "Requesting Socratic hint..."
+                return tui.Action.Redraw
+            }
+            if code == 'n' || code == 'N' || code == terminal.KEY_RIGHT {
+                if s.editor.dirty {
+                    let _ = save_editor_buffer(mut s)
+                }
+                let n = s.cards.len()
+                if n > 0u64 {
+                    s.active_idx = (s.active_idx + 1u64) % n
+                    load_active_card(mut s)
+                }
+                return tui.Action.Redraw
+            }
+            if code == 'p' || code == 'P' || code == terminal.KEY_LEFT {
+                if s.editor.dirty {
+                    let _ = save_editor_buffer(mut s)
+                }
+                let n = s.cards.len()
+                if n > 0u64 {
+                    s.active_idx = if s.active_idx == 0u64 { n - 1u64 } else { s.active_idx - 1u64 }
+                    load_active_card(mut s)
+                }
+                return tui.Action.Redraw
+            }
+            if code == 'j' || code == terminal.KEY_DOWN {
+                if s.focus_chat {
+                    s.chat_scroll = s.chat_scroll + 2u64
+                } else {
+                    s.editor.scroll_y = s.editor.scroll_y + 2u64
+                }
+                return tui.Action.Redraw
+            }
+            if code == 'k' || code == terminal.KEY_UP {
+                if s.focus_chat {
+                    s.chat_scroll = if s.chat_scroll >= 2u64 { s.chat_scroll - 2u64 } else { 0u64 }
+                } else {
+                    s.editor.scroll_y = if s.editor.scroll_y >= 2u64 { s.editor.scroll_y - 2u64 } else { 0u64 }
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_TAB {
+                s.focus_chat = !s.focus_chat
+                s.status_note = if s.focus_chat { "Scroll focus: Socratic Tutor pane" } else { "Scroll focus: Code pane" }
+                return tui.Action.Redraw
+            }
+            if code == 'r' || code == 'R' {
+                let card = s.cards[s.active_idx]
+                let _ = reset_card_file(s.home_dir, card)
+                s.editor = CodeEditor.from_text(read_card_code(s.home_dir, card))
+                s.test_res = TestRunResult.not_run()
+                s.want_cancel_jobs = true
+                s.status_note = "Reset ${card.id} back to starter code."
+                return tui.Action.Redraw
+            }
+        }
+    }
+    tui.Action.None
+}
+
+priv fn abort_child(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+/// Stops a Trinkey bridge child. Closing its stdin makes it exit and close the serial port;
+/// abort afterwards guarantees it is gone.
+priv fn stop_led_child(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt {
+        .Some(c) => {
+            let child = move c
+            std.sys.IoChild.close_stdin(mut child)
+            std.sys.IoChild.abort(move child)
+        },
+        .None => (),
+    }
+}
+
+priv fn reap_led_child(move opt: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    match move opt {
+        .None => Option.None,
+        .Some(c) => {
+            let child = move c
+            let exited = try {
+                child.try_wait()?
+            } catch {
+                _ => Option.Some(std.sys.Exit.Unknown),
+            }
+            if exited is .Some(_) {
+                let _ = try { std.sys.IoChild.close_exit(move child)? } catch { _ => std.sys.Exit.Unknown }
+                Option.None
+            } else {
+                Option.Some(move child)
+            }
+        },
+    }
+}
+
+priv fn step_test_child(
+    mut state: AppState,
+    move existing: Option<std.sys.IoChild>,
+    move led: Option<std.sys.IoChild>,
+    now: u64,
+) -> (Option<std.sys.IoChild>, Option<std.sys.IoChild>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if state.want_cancel_jobs {
+        abort_child(move existing)
+        stop_led_child(move led)
+        state.testing = false
+        return (Option.None, Option.None, true)
+    }
+    let led_now = reap_led_child(move led)
+    if state.want_start_test {
+        state.want_start_test = false
+        abort_child(move existing)
+        stop_led_child(move led_now)
+        let card = state.cards[state.active_idx]
+        if is_convex_card(card) {
+            // Convex cards are notes pages: check the written answer, no blood test, no LEDs.
+            let notes = state.editor.to_text()
+            let res = check_convex_notes(card, notes)
+            apply_test_result(mut state, move res)
+            state.led_frames = Vec.new<TrinkeyFrame>()
+            state.led_note = ""
+            return (Option.None, Option.None, true)
+        }
+        let spawned: Option<std.sys.IoChild> = try {
+            let c = spawn_card_tests(state.home_dir, card)?
+            Option.Some(move c)
+        } catch {
+            _ => Option.None,
+        }
+        match move spawned {
+            .Some(c) => {
+                state.testing = true
+                state.test_started_ns = now
+                state.test_elapsed_ms = 0u64
+                state.status_note = "Testing ${card.id}..."
+                state.led_frames = Vec.new<TrinkeyFrame>()
+                let port = detect_trinkey_port()
+                state.led_port = port.clone()
+                state.led_note = if port.len() > 0u64 { "Trinkey on ${port}: blue spin while tests run." } else { "" }
+                let led_child = start_trinkey_session(state.home_dir, port)
+                return (Option.Some(move c), move led_child, true)
+            },
+            .None => {
+                state.testing = false
+                state.test_res = TestRunResult {
+                    ran: true,
+                    ok: false,
+                    summary: "ERROR: failed to spawn blood binary",
+                    diagnostics: ["Ensure blood is installed at ~/.blood/bin/blood."],
+                }
+                state.status_note = "Error: could not spawn blood."
+                return (Option.None, Option.None, true)
+            },
+        }
+    }
+    match move existing {
+        .None => (Option.None, move led_now, false),
+        .Some(c) => {
+            let child = move c
+            state.test_elapsed_ms = if now > state.test_started_ns { (now - state.test_started_ns) / 1_000_000u64 } else { 0u64 }
+            let exited = try {
+                child.try_wait()?
+            } catch {
+                _ => Option.Some(std.sys.Exit.Unknown),
+            }
+            if exited is .Some(_) {
+                let out: Option<std.sys.Output> = try {
+                    let o = std.sys.IoChild.close(move child)?
+                    Option.Some(o)
+                } catch {
+                    _ => Option.None,
+                }
+                let led_after = match out {
+                    .Some(o) => {
+                        let res = output_to_test_result(o)
+                        let passed = res.ok && res.passed > 0u64
+                        apply_test_result(mut state, move res)
+                        finish_led_feedback(mut state, move led_now, passed)
+                    },
+                    .None => {
+                        state.testing = false
+                        state.status_note = "Error reading blood test output."
+                        finish_led_feedback(mut state, move led_now, false)
+                    },
+                }
+                (Option.None, move led_after, true)
+            } else {
+                (Option.Some(move child), move led_now, true)
+            }
+        },
+    }
+}
+
+/// After a test run: collect the card's LED frames (Trinkey cards), update the preview note,
+/// and hand the pass/fail plan to the Trinkey bridge (which plays it and closes the port).
+priv fn finish_led_feedback(mut state: AppState, move led: Option<std.sys.IoChild>, passed: bool) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let card = state.cards[state.active_idx]
+    let trinkey_card = is_trinkey_card(card)
+    let frames = if trinkey_card { run_trinkey_harness(state.home_dir, card) } else { Vec.new<TrinkeyFrame>() }
+    state.led_frames = frames
+    let port = detect_trinkey_port()
+    let preview = if trinkey_card {
+        if state.led_frames.len() > 0u64 { "" } else { "No LED frames yet (fix compile errors and test again). " }
+    } else {
+        ""
+    }
+    let verdict = if passed {
+        if trinkey_card { "PASS: Blood-red pulse, then your LED frames." } else { "PASS: Blood-red glow." }
+    } else {
+        "Not passing yet: steady blue, keep going."
+    }
+    if port.len() == 0u64 {
+        state.led_note = "${preview}(no Trinkey detected, showing terminal preview)"
+        stop_led_child(move led)
+        return Option.None
+    }
+    state.led_note = "${preview}${verdict} Trinkey on ${port}."
+    let plan = build_trinkey_plan(passed, trinkey_card, state.led_frames.view_of())
+    match move led {
+        .Some(c) => {
+            let child = move c
+            finish_trinkey_session(mut child, plan)
+            Option.Some(move child)
+        },
+        .None => {
+            match start_trinkey_session(state.home_dir, port) {
+                .Some(c) => {
+                    let child = move c
+                    finish_trinkey_session(mut child, plan)
+                    Option.Some(move child)
+                },
+                .None => Option.None,
+            }
+        },
+    }
+}
+
+priv fn step_tutor_child(
+    mut state: AppState,
+    move existing: Option<std.sys.IoChild>,
+    now: u64,
+    right_w: u64,
+    rows: u64,
+) -> (Option<std.sys.IoChild>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if state.want_cancel_jobs {
+        abort_child(move existing)
+        state.tutor_streaming = false
+        state.tutor_line_buf = std.bytes.Bytes.new()
+        return (Option.None, true)
+    }
+    if state.want_start_tutor {
+        state.want_start_tutor = false
+        abort_child(move existing)
+        let card = state.cards[state.active_idx]
+        let code = state.editor.to_text()
+        if state.want_tutor_hint {
+            state.dialogue.push(DialogueTurn { role: "you", text: "[Requested a Socratic hint]" })
+        } else {
+            state.dialogue.push(DialogueTurn { role: "you", text: state.want_tutor_question.clone() })
+        }
+        let prompt = build_socratic_prompt(
+            card,
+            code,
+            state.test_res,
+            state.dialogue.view_of(),
+            state.want_tutor_question,
+            state.want_tutor_hint,
+        )
+        state.dialogue.push(DialogueTurn { role: "tutor", text: "" })
+        state.tutor_turn_idx = state.dialogue.len() - 1u64
+        state.tutor_received_deltas = false
+        state.tutor_line_buf = std.bytes.Bytes.new()
+        auto_scroll_chat_bottom(mut state, right_w, rows)
+
+        let spawned: Option<std.sys.IoChild> = try {
+            let c = spawn_claude_stream(prompt)?
+            Option.Some(move c)
+        } catch {
+            _ => Option.None,
+        }
+        match move spawned {
+            .Some(c) => {
+                state.tutor_streaming = true
+                state.tutor_started_ns = now
+                state.tutor_elapsed_ms = 0u64
+                state.status_note = "Tutor is responding..."
+                return (Option.Some(move c), true)
+            },
+            .None => {
+                state.tutor_streaming = false
+                state.dialogue[state.tutor_turn_idx].text = "Socratic tutor unavailable: could not run 'claude' CLI. Check that Claude Code is installed and logged in."
+                state.status_note = "Tutor unavailable (check 'claude' CLI)."
+                return (Option.None, true)
+            },
+        }
+    }
+    match move existing {
+        .None => (Option.None, false),
+        .Some(c) => {
+            let child = move c
+            state.tutor_elapsed_ms = if now > state.tutor_started_ns { (now - state.tutor_started_ns) / 1_000_000u64 } else { 0u64 }
+            let reads = 0u64
+            while reads < 16u64 {
+                let got = try {
+                    child.read_stdout_within(mut state.tutor_line_buf, 0u64)?
+                } catch {
+                    _ => 0u64,
+                }
+                if got == 0u64 {
+                    break
+                }
+                reads = reads + 1u64
+            }
+            if drain_tutor_stream_lines(mut state) {
+                auto_scroll_chat_bottom(mut state, right_w, rows)
+            }
+            let exited = try {
+                child.try_wait()?
+            } catch {
+                _ => Option.Some(std.sys.Exit.Unknown),
+            }
+            if exited is .Some(_) {
+                let out: Option<std.sys.Output> = try {
+                    let o = std.sys.IoChild.close(move child)?
+                    Option.Some(o)
+                } catch {
+                    _ => Option.None,
+                }
+                match out {
+                    .Some(o) => {
+                        if o.stdout.len() > 0 {
+                            state.tutor_line_buf.push_str(o.stdout)
+                        }
+                        state.tutor_line_buf.push_str("\n")
+                        let _ = drain_tutor_stream_lines(mut state)
+                        if state.tutor_turn_idx < state.dialogue.len() && state.dialogue[state.tutor_turn_idx].text.len() == 0 {
+                            let err_txt = std.text.trim(o.stderr)
+                            if err_txt.len() > 0 {
+                                let clean = scrub_dashes(err_txt)
+                                state.dialogue[state.tutor_turn_idx].text = "Socratic tutor error (is 'claude' logged in?): ${clean}"
+                            } else {
+                                state.dialogue[state.tutor_turn_idx].text = "Socratic tutor returned an empty response. Run 'claude' in terminal to verify login."
+                            }
+                        }
+                    },
+                    .None => {
+                        if state.tutor_turn_idx < state.dialogue.len() && state.dialogue[state.tutor_turn_idx].text.len() == 0 {
+                            state.dialogue[state.tutor_turn_idx].text = "Socratic tutor stream interrupted."
+                        }
+                    },
+                }
+                state.tutor_streaming = false
+                state.status_note = "Tutor replied. Press 'e' to edit inline or 'a' to follow up."
+                auto_scroll_chat_bottom(mut state, right_w, rows)
+                (Option.None, true)
+            } else {
+                (Option.Some(move child), true)
+            }
+        },
+    }
+}
+
+/// Runs one interactive TUI session with non-blocking async blood test and streaming claude -p.
+priv fn run_tui_session(
+    mut state: AppState,
+    caps: terminal.Caps,
+    theme: tui.Theme,
+    run_cfg: tui.RunConfig,
+    wch: terminal.WakeChannel,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let h = terminal.Host.open()
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return
+    }
+    let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.set_theme(theme.clone())
+    let ws = h.size()
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        rt.resize(ws.ws_col, ws.ws_row)
+    }
+
+    let test_child: Option<std.sys.IoChild> = Option.None
+    let tutor_child: Option<std.sys.IoChild> = Option.None
+    let led_child: Option<std.sys.IoChild> = Option.None
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let quit = false
+    let tick_ns = 80_000_000u64
+
+    while !quit && h.is_tty() {
+        let now = h.now()
+        let right_w = (rt.cols.to_u64() * 45u64) / 100u64
+        let rows = rt.rows.to_u64()
+
+        let (next_tc, next_led, d1) = step_test_child(mut state, move test_child, move led_child, now)
+        test_child = move next_tc
+        led_child = move next_led
+        let (next_uc, d2) = step_tutor_child(mut state, move tutor_child, now, right_w, rows)
+        tutor_child = move next_uc
+        state.want_cancel_jobs = false
+        if d1 || d2 {
+            rt.mark_dirty()
+        }
+
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                break
+            }
+        }
+
+        if rt.is_dirty() {
+            let _ = rt.render(now, |mut v| { draw_app(mut state, mut v) })
+            if !rt.flush(mut h) {
+                break
+            }
+        }
+
+        let active_jobs = state.testing || state.tutor_streaming
+        let tick_dl = if active_jobs { h.now() + tick_ns } else { 0u64 }
+        let deadline = rt.keys.wait_deadline(tick_dl)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wch, deadline, mut scratch)
+        if ready < 0 {
+            break
+        }
+
+        if active_jobs {
+            state.spinner_frame = state.spinner_frame + 1u64
+        }
+
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        if input_ready || rt.keys.deadline != 0u64 {
+            let ev_now = h.now()
+            events.clear()
+            rt.step_bytes([], ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            let en = events.len()
+            for i in 0..en {
+                let ev = events[i]
+                let _ = rt.route_event(ev)
+                let act = handle_event(mut state, ev)
+                match act {
+                    tui.Action.Quit => { quit = true; break },
+                    tui.Action.Redraw => rt.mark_dirty(),
+                    tui.Action.None => (),
+                }
+            }
+        }
+    }
+
+    abort_child(move test_child)
+    abort_child(move tutor_child)
+    stop_led_child(move led_child)
+    let _ = terminal.Host.close(move h)
+}
+
+/// Counts mastered cards that belong to the given deck.
+pub fn mastered_in_deck(progress: ProgressStore, cards: [Card]) -> u64 {
+    let count = 0u64
+    let n = cards.len()
+    for i in 0..n {
+        if progress.is_mastered(cards[i].id) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Header title for the active deck.
+pub fn deck_title(card: Card) -> str {
+    if is_convex_card(card) {
+        return "CONVEX SOCRATIC TUTOR"
+    }
+    "BLOOD SOCRATIC TUTOR"
+}
+
+/// Left pane label: Convex cards hold notes, Blood cards hold code.
+pub fn code_pane_label(card: Card) -> str {
+    if is_convex_card(card) {
+        return "NOTES"
+    }
+    "CODE"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        _ => (),
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("blood-tutor ${APP_VERSION} - Blood Socratic Tutor TUI\n")
+    out.push_str("Usage: blood-tutor [version | -v | --version | --help | --list-cards | --trinkey | --card ID | --topic blood|convex | --convex]\n\n")
+    out.push_str("Convex track: blood-tutor --topic convex opens 11 Socratic Convex cards.\n")
+    out.push_str("  Convex cards are notes pages: do the hands-on steps in ~/convex-scratch (npx convex dev),\n")
+    out.push_str("  press 'e' and write your answer after ANSWER:, then 't' to record it and 'a' to discuss it.\n")
+    out.push_str("  blood-tutor --list-cards --topic convex   list the Convex cards\n\n")
+    out.push_str("Trinkey LED Hardware: blood-tutor --trinkey opens Exercise 1 (Solid Color).\n")
+    out.push_str("  blood-tutor --card 12-trinkey-chase   open the 4-LED Chase exercise\n")
+    out.push_str("  blood-tutor --card 13-trinkey-moods   open the Mood Modes exercise\n")
+    out.push_str("  Press 't' to test: the Trinkey spins blue while tests run, glows Blood red on pass,\n")
+    out.push_str("  and settles on steady blue when not passing yet. Trinkey exercises then show your frames.\n\n")
+    out.push_str("Keybindings (NORMAL mode):\n")
+    out.push_str("  e / i      Enter inline EDIT mode (Socratic Tutor stays visible!)\n")
+    out.push_str("  t          Run 'blood test --json --no-color' asynchronously with live spinner\n")
+    out.push_str("  a          Ask the Socratic Tutor (live streaming claude -p)\n")
+    out.push_str("  h          Request a streaming Socratic hint\n")
+    out.push_str("  n / p      Next / Previous card (or Right / Left arrows)\n")
+    out.push_str("  j / k      Scroll active pane (or Down / Up arrows)\n")
+    out.push_str("  Tab        Switch scroll focus between Code and Tutor panes\n")
+    out.push_str("  r          Reset active card to starter code\n")
+    out.push_str("  E          Optional fallback: open active card in external $$EDITOR\n")
+    out.push_str("  q / Esc    Quit cleanly\n\n")
+    out.push_str("Keybindings (inline EDIT mode):\n")
+    out.push_str("  Ctrl-S     Save .blood file immediately\n")
+    out.push_str("  Ctrl-R     Save .blood file and run blood test without leaving EDIT mode\n")
+    out.push_str("  Esc        Save and return to NORMAL mode\n")
+    out.push_str("  Tab        Insert 4 spaces\n")
+    out.push_str("  Enter      New line preserving leading indentation\n")
+    out.push_str("  Ctrl-A/E   Jump to start / end of line (or Home / End)\n\n")
+    out.push_str("Environment:\n")
+    out.push_str("  BLOOD_TUTOR_HOME        Override card/progress folder (default ~/.blood-tutor)\n")
+    out.push_str("  BLOOD_TUTOR_CONVEX_URL  Optional Convex HTTP endpoint for progress sync\n")
+    out.push_str("  EDITOR                  Fallback external editor for uppercase 'E'\n")
+    write_stdout(out.into_str_lossy())
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let arg_i = 0u64
+    let start_card = ""
+    let pending_send = false
+    let send_r = "0"
+    let send_g = "0"
+    let send_b = "0"
+    let want_card_value = false
+    let topic = "blood"
+    let want_topic_value = false
+    let list_cards = false
+    while true {
+        let a = match std.sys.Env.arg(arg_i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        arg_i = arg_i + 1u64
+        if is_version_arg(a) {
+            write_stdout("blood-tutor ${APP_VERSION}\n")
+            return 0u8
+        }
+        if a == "--help" || a == "-h" {
+            print_help()
+            return 0u8
+        }
+        if want_card_value {
+            want_card_value = false
+            start_card = a
+            continue
+        }
+        if want_topic_value {
+            want_topic_value = false
+            topic = normalize_topic(a)
+            if topic.len() == 0u64 {
+                write_stdout("Unknown topic '${a}'. Use --topic blood or --topic convex.\n")
+                return 2u8
+            }
+            continue
+        }
+        if a == "--topic" {
+            want_topic_value = true
+            continue
+        }
+        if a.starts_with("--topic=") {
+            topic = normalize_topic(a[8u64..a.len()])
+            if topic.len() == 0u64 {
+                write_stdout("Unknown topic in '${a}'. Use --topic blood or --topic convex.\n")
+                return 2u8
+            }
+            continue
+        }
+        if a == "--convex" || a == "convex" {
+            topic = "convex"
+            continue
+        }
+        if a == "--trinkey" {
+            start_card = "11-trinkey-solid-color"
+            continue
+        }
+        if a == "--card" {
+            want_card_value = true
+            continue
+        }
+        if a == "--trinkey-send" {
+            pending_send = true
+            send_r = match std.sys.Env.arg(arg_i) { .Some(v) => v, .None => "0" }
+            send_g = match std.sys.Env.arg(arg_i + 1u64) { .Some(v) => v, .None => "0" }
+            send_b = match std.sys.Env.arg(arg_i + 2u64) { .Some(v) => v, .None => "0" }
+            arg_i = arg_i + 3u64
+            continue
+        }
+        if a == "--list-cards" {
+            list_cards = true
+            continue
+        }
+    }
+    if want_topic_value {
+        write_stdout("--topic needs a value: blood or convex.\n")
+        return 2u8
+    }
+    // A Convex card id implies the Convex track.
+    if start_card.starts_with("convex-") {
+        topic = "convex"
+    }
+    if list_cards {
+            let cards = cards_for_topic(topic)
+            let cn = cards.len()
+            for ci in 0..cn {
+                let c = cards[ci]
+                let num = ci + 1u64
+                write_stdout("${num}. ${c.id} | ${c.title} (${c.track} L${c.level})\n")
+            }
+            return 0u8
+    }
+
+    let home_dir = tutor_home_dir()
+    if pending_send {
+        ensure_dir(home_dir)
+        return trinkey_send_cli(home_dir, send_r, send_g, send_b)
+    }
+    let convex_url = match std.sys.Env.var_non_empty("BLOOD_TUTOR_CONVEX_URL") {
+        .Some(u) => u,
+        .None => "",
+    }
+    let cards = cards_for_topic(topic)
+    seed_workspace(home_dir, cards.view_of())
+    let progress = load_progress("${home_dir}/progress.json")
+
+    let start_idx = if start_card.len() > 0u64 {
+        match find_card_index(cards.view_of(), start_card) {
+            .Some(i) => i,
+            .None => try {
+                let n = std.num.parse_u64(start_card)?
+                if n >= 1u64 && n <= cards.len() { n - 1u64 } else { 0u64 }
+            } catch {
+                _ => 0u64,
+            },
+        }
+    } else {
+        0u64
+    }
+    let first_card = cards[start_idx]
+    let first_code = read_card_code(home_dir, first_card)
+    let init_dialogue = Vec.new<DialogueTurn>()
+    init_dialogue.push(DialogueTurn {
+        role: "tutor",
+        text: first_card.opening_question.clone(),
+    })
+
+    let state = AppState {
+        home_dir,
+        convex_url,
+        cards,
+        active_idx: start_idx,
+        progress,
+        editor: CodeEditor.from_text(first_code),
+        test_res: TestRunResult.not_run(),
+        dialogue: init_dialogue,
+        ask: AskInput.new(),
+        tutor_line_buf: std.bytes.Bytes.new(),
+        led_frames: Vec.new<TrinkeyFrame>(),
+    }
+
+    let caps = terminal.caps_from_env()
+    let theme = blood_theme(caps.color)
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: true,
+        probes: true,
+        tick_ms: 80u64,
+        title: "Blood Socratic Tutor",
+    }
+
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+
+        let running = true
+        while running {
+            run_tui_session(mut state, caps, theme.clone(), run_cfg, wch)
+            if state.pending_edit_external {
+                state.pending_edit_external = false
+                let card = state.cards[state.active_idx]
+                let src_path = card_source_path(state.home_dir, card)
+                let edited = launch_editor(src_path)
+                if edited {
+                    state.editor = CodeEditor.from_text(read_card_code(state.home_dir, card))
+                    state.want_start_test = true
+                } else {
+                    state.status_note = "Could not launch external $$EDITOR."
+                }
+            } else {
+                running = false
+            }
+        }
+    }
+
+    0u8
+}

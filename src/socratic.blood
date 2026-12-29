@@ -1,0 +1,273 @@
+namespace blood_tutor;
+
+/// One turn in the Socratic tutor dialogue pane.
+@derive(std.Eq, std.Show)
+pub struct DialogueTurn {
+    role: str,
+    text: str,
+}
+
+/// Parsed event from one stdout line of 'claude -p --output-format stream-json --verbose --include-partial-messages'.
+@derive(std.Eq, std.Show)
+pub enum StreamEvent {
+    Delta { text: str },
+    FinalText { text: str },
+    ErrorText { text: str },
+    Ignore,
+}
+
+/// Formats the current test result into a concise block for the Socratic prompt.
+pub fn format_test_summary(res: TestRunResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(res.summary)
+    let dn = res.diagnostics.len()
+    for i in 0..dn {
+        if i < 3u64 {
+            out.push_str("\n- ")
+            out.push_str(res.diagnostics[i])
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a strict Socratic Blood tutor prompt for claude -p.
+pub fn build_socratic_prompt(
+    card: Card,
+    code: str,
+    test_res: TestRunResult,
+    history: [DialogueTurn],
+    user_msg: str,
+    is_hint: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    if is_convex_card(card) {
+        out.push_str("You are a Socratic tutor for Convex (the reactive backend: schema, queries, mutations, actions, indexes, auth, components).\n")
+        out.push_str("Rules:\n")
+        out.push_str("1. Guide the learner with 1 to 2 crisp questions. Never dump the full solution code.\n")
+        out.push_str("2. The learner does hands-on steps in a scratch Convex project (~/convex-scratch, npx convex dev) and writes answers in the notes pane.\n")
+        out.push_str("3. Keep your reply concise (3 to 6 short lines) for a terminal side pane.\n")
+        out.push_str("4. Never use em dashes.\n\n")
+        out.push_str("Active Card: ${card.title} (${card.track}, Level ${card.level})\n")
+        out.push_str("Prompt: ${card.prompt}\n\n")
+        out.push_str("Learner's current notes:\n${code}\n\n")
+        let csum = format_test_summary(test_res)
+        out.push_str("Latest answer check:\n${csum}\n\n")
+        let chn = history.len()
+        let cstart = if chn > 6u64 { chn - 6u64 } else { 0u64 }
+        if cstart < chn {
+            out.push_str("Recent dialogue:\n")
+            for i in cstart..chn {
+                let role = history[i].role
+                let text = history[i].text
+                if text.len() > 0 {
+                    out.push_str("${role}: ${text}\n")
+                }
+            }
+            out.push_str("\n")
+        }
+        if is_hint {
+            out.push_str("The learner pressed Hint. Give one focused Socratic nudge pointing at the next step without writing the solution.")
+        } else {
+            out.push_str("Learner says: ${user_msg}\nRespond as the Socratic Convex tutor.")
+        }
+        return out.into_str_lossy()
+    }
+    out.push_str("You are a Socratic tutor for Anomaly Co's Blood programming language (v0.0.19).\n")
+    out.push_str("Rules:\n")
+    out.push_str("1. Guide the learner with 1 to 2 crisp questions. Never dump the full solution code.\n")
+    out.push_str("2. Explain any Blood compiler or test error in plain language.\n")
+    out.push_str("3. Keep your reply concise (3 to 6 short lines) for a terminal side pane.\n")
+    out.push_str("4. Never use em dashes.\n\n")
+    out.push_str("Active Card: ${card.title} (${card.track}, Level ${card.level})\n")
+    out.push_str("Prompt: ${card.prompt}\n\n")
+    out.push_str("Learner's current .blood code:\n${code}\n\n")
+    let tsum = format_test_summary(test_res)
+    out.push_str("Latest blood test output:\n${tsum}\n\n")
+
+    let hn = history.len()
+    let start = if hn > 6u64 { hn - 6u64 } else { 0u64 }
+    if start < hn {
+        out.push_str("Recent dialogue:\n")
+        for i in start..hn {
+            let role = history[i].role
+            let text = history[i].text
+            if text.len() > 0 {
+                out.push_str("${role}: ${text}\n")
+            }
+        }
+        out.push_str("\n")
+    }
+
+    if is_hint {
+        out.push_str("The learner pressed Hint. Give one focused Socratic nudge pointing at the next step without writing the solution.")
+    } else {
+        out.push_str("Learner says: ${user_msg}\nRespond as the Socratic Blood tutor.")
+    }
+    out.into_str_lossy()
+}
+
+/// Parses one line of claude stream-json (or plain text fallback) into a StreamEvent.
+pub fn parse_claude_stream_line(line: str) -> StreamEvent {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0 {
+        return StreamEvent.Ignore
+    }
+    // Plain text fallback when line is not a JSON object
+    if trimmed.byte(0u64) != 123u8 {
+        let clean_plain = scrub_dashes(trimmed)
+        return StreamEvent.Delta { text: "${clean_plain}\n" }
+    }
+
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let ev = try {
+        let typ = c.str_or("type", "")?
+
+        // 1. Wrapped Anthropic streaming event: {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}}
+        if typ == "stream_event" {
+            match c.opt_field("event")? {
+                .Some(inner) => {
+                    let ityp = inner.str_or("type", "")?
+                    if ityp == "content_block_delta" {
+                        match inner.opt_field("delta")? {
+                            .Some(delta) => {
+                                let dtyp = delta.str_or("type", "")?
+                                if dtyp == "text_delta" {
+                                    let txt = delta.str_or("text", "")?
+                                    if txt.len() > 0 {
+                                        return StreamEvent.Delta { text: scrub_dashes(txt) }
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            return StreamEvent.Ignore
+        }
+
+        // 2. Direct unwrapped content_block_delta
+        if typ == "content_block_delta" {
+            match c.opt_field("delta")? {
+                .Some(delta) => {
+                    let dtyp = delta.str_or("type", "")?
+                    if dtyp == "text_delta" {
+                        let txt = delta.str_or("text", "")?
+                        if txt.len() > 0 {
+                            return StreamEvent.Delta { text: scrub_dashes(txt) }
+                        }
+                    }
+                },
+                .None => (),
+            }
+            return StreamEvent.Ignore
+        }
+
+        // 3. Full assistant message object: {"type":"assistant","message":{"content":[{"type":"text","text":"..."}]}}
+        if typ == "assistant" {
+            match c.opt_field("message")? {
+                .Some(msg) => {
+                    match msg.opt_field("content")? {
+                        .Some(arr0) => {
+                            let arr = arr0
+                            let acc = std.bytes.Bytes.new()
+                            while true {
+                                match arr.next_elem()? {
+                                    .None => break,
+                                    .Some(block) => {
+                                        let btyp = block.str_or("type", "")?
+                                        if btyp == "text" {
+                                            let txt = block.str_or("text", "")?
+                                            acc.push_str(txt)
+                                        }
+                                    },
+                                }
+                            }
+                            let full = acc.into_str_lossy()
+                            if full.len() > 0 {
+                                return StreamEvent.FinalText { text: scrub_dashes(full) }
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            return StreamEvent.Ignore
+        }
+
+        // 4. Final result object: {"type":"result","is_error":false,"result":"..."}
+        if typ == "result" {
+            let is_err = c.bool_or("is_error", false)?
+            let res_txt = c.str_or("result", "")?
+            if is_err {
+                let clean = if res_txt.len() > 0 { scrub_dashes(res_txt) } else { "Claude CLI reported an error." }
+                return StreamEvent.ErrorText { text: clean }
+            }
+            if res_txt.len() > 0 {
+                return StreamEvent.FinalText { text: scrub_dashes(res_txt) }
+            }
+            return StreamEvent.Ignore
+        }
+
+        // 5. Explicit error object
+        if typ == "error" {
+            let msg = c.str_or("message", "Claude stream error")?
+            return StreamEvent.ErrorText { text: scrub_dashes(msg) }
+        }
+
+        StreamEvent.Ignore
+    } catch {
+        _ => StreamEvent.Ignore,
+    }
+    ev
+}
+
+/// Resolves the claude CLI binary (~/.local/bin/claude fallback).
+pub fn resolve_claude_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => {
+            let candidate = "${h}/.local/bin/claude"
+            let exists = try {
+                let _ = std.sys.Fs.lstat(candidate)?
+                true
+            } catch {
+                _ => false,
+            }
+            if exists { return candidate }
+        },
+        .None => (),
+    }
+    "claude"
+}
+
+/// Spawns 'claude -p --output-format stream-json --verbose --include-partial-messages' asynchronously.
+pub fn spawn_claude_stream(prompt: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let claude_bin = resolve_claude_bin()
+    let cmd = std.sys.Command {
+        program: claude_bin,
+        args: [
+            "-p",
+            prompt.clone(),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        detached: false,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}

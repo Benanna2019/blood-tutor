@@ -1,0 +1,175 @@
+namespace blood_tutor;
+
+/// One progressive, testable Blood exercise card.
+pub struct Card {
+    id: str,
+    pkg_name: str,
+    title: str,
+    track: str,
+    level: u8,
+    prompt: str,
+    opening_question: str,
+    starter_code: str,
+}
+
+/// Returns the built-in 13-card Blood Socratic curriculum (10 core cards plus 3 Trinkey LED Hardware cards).
+pub fn default_cards() -> Vec<Card> {
+    let cards = Vec.new<Card>()
+
+    cards.push(Card {
+        id: "01-functions-types",
+        pkg_name: "card01",
+        title: "Functions and Types",
+        track: "Core",
+        level: 1u8,
+        prompt: "Implement clamp_score(x, lo, hi) to bound an i64 score into [lo, hi], and is_passing(score) returning true when score >= 70.",
+        opening_question: "In Blood, if-expressions return values directly. How can you express clamp_score cleanly without mutating variables?",
+        starter_code: "namespace card01;\n\npub fn clamp_score(x: i64, lo: i64, hi: i64) -> i64 {\n    // TODO: return lo when x < lo, hi when x > hi, otherwise x\n    x\n}\n\npub fn is_passing(score: i64) -> bool {\n    // TODO: return true when score is at least 70\n    false\n}\n\ntest \"clamp bounds\" {\n    assert clamp_score(-5, 0, 100) == 0\n    assert clamp_score(42, 0, 100) == 42\n    assert clamp_score(150, 0, 100) == 100\n}\n\ntest \"passing threshold\" {\n    assert !is_passing(69)\n    assert is_passing(70)\n    assert is_passing(95)\n}\n",
+    })
+
+    cards.push(Card {
+        id: "02-structs-methods",
+        pkg_name: "card02",
+        title: "Structs and Methods",
+        track: "Core",
+        level: 1u8,
+        prompt: "Complete Rect.area, Rect.perimeter, and mutating method Rect.scale(mut r: Rect, factor: i64) to multiply both width and height.",
+        opening_question: "Why does Rect.scale take 'mut r: Rect' while Rect.area takes 'r: Rect'? What does Blood enforce at the call site?",
+        starter_code: "namespace card02;\n\npub struct Rect {\n    w: i64,\n    h: i64,\n}\n\npub fn Rect.area(r: Rect) -> i64 {\n    // TODO: return width * height\n    0\n}\n\npub fn Rect.perimeter(r: Rect) -> i64 {\n    // TODO: return 2 * (w + h)\n    0\n}\n\npub fn Rect.scale(mut r: Rect, factor: i64) {\n    // TODO: multiply r.w and r.h by factor\n}\n\ntest \"rect geometry\" {\n    let r = Rect { w: 4, h: 6 }\n    assert r.area() == 24\n    assert r.perimeter() == 20\n    r.scale(3)\n    assert r.w == 12\n    assert r.h == 18\n    assert r.area() == 216\n}\n",
+    })
+
+    cards.push(Card {
+        id: "03-enums-match",
+        pkg_name: "card03",
+        title: "Enums and Pattern Matching",
+        track: "Core",
+        level: 2u8,
+        prompt: "Match over Shape variants (Circle, Square, Rect) in approx_area(s: Shape) -> i64 using 3 * r * r for Circle.",
+        opening_question: "What happens in Blood if you forget one variant in a match expression over an enum?",
+        starter_code: "namespace card03;\n\npub enum Shape {\n    Circle { r: i64 },\n    Square { side: i64 },\n    Rect { w: i64, h: i64 },\n}\n\npub fn approx_area(s: Shape) -> i64 {\n    // TODO: match s: Circle => 3 * r * r, Square => side * side, Rect => w * h\n    0\n}\n\ntest \"shape areas\" {\n    assert approx_area(Shape.Circle { r: 2 }) == 12\n    assert approx_area(Shape.Square { side: 5 }) == 25\n    assert approx_area(Shape.Rect { w: 3, h: 7 }) == 21\n}\n",
+    })
+
+    cards.push(Card {
+        id: "04-errors-fails",
+        pkg_name: "card04",
+        title: "Error Handling (fails and ?)",
+        track: "Effects",
+        level: 2u8,
+        prompt: "Fix first_double to declare its failure set, and implement first_double_or using try/catch to return fallback when NotFound occurs.",
+        opening_question: "Why does the compiler reject '?' inside first_double right now, and how do 'fails { ... }' and 'try/catch' differ?",
+        starter_code: "namespace card04;\n\npub fn find_positive(nums: [i64]) -> i64 fails { NotFound } {\n    for n in nums {\n        if n > 0 { return n }\n    }\n    fail NotFound {}\n}\n\n// TODO: add fails { NotFound } to first_double\npub fn first_double(nums: [i64]) -> i64 {\n    find_positive(nums)? * 2\n}\n\npub fn first_double_or(nums: [i64], fallback: i64) -> i64 {\n    // TODO: call first_double(nums)? inside try { ... } catch { NotFound => fallback }\n    fallback\n}\n\ntest \"propagates and catches\" {\n    let d = first_double([-3, 0, 7, 2])?\n    assert d == 14\n    assert first_double_or([-5, 0, -1], 99) == 99\n    assert first_double_or([-5, 4, 2], 99) == 8\n}\n",
+    })
+
+    cards.push(Card {
+        id: "05-slices-vecs",
+        pkg_name: "card05",
+        title: "Collections, Slices and Vecs",
+        track: "Core",
+        level: 2u8,
+        prompt: "Implement filter_above(nums: [i64], threshold: i64) -> Vec<i64> keeping elements strictly greater than threshold, and sum_slice(nums: [i64]) -> i64.",
+        opening_question: "Why is it idiomatic in Blood to accept a slice '[i64]' as input while returning an owned 'Vec<i64>'?",
+        starter_code: "namespace card05;\n\npub fn filter_above(nums: [i64], threshold: i64) -> Vec<i64> {\n    let out = Vec.new<i64>()\n    // TODO: push each n in nums where n > threshold\n    out\n}\n\npub fn sum_slice(nums: [i64]) -> i64 {\n    // TODO: sum all elements in nums\n    0\n}\n\ntest \"filter and sum\" {\n    let kept = filter_above([1, 8, 3, 12, 5], 5)\n    assert kept.len() == 2\n    assert kept[0] == 8\n    assert kept[1] == 12\n    assert sum_slice(kept.view_of()) == 20\n    assert sum_slice([]) == 0\n}\n",
+    })
+
+    cards.push(Card {
+        id: "06-ownership-move",
+        pkg_name: "card06",
+        title: "Ownership, move and clone",
+        track: "Memory",
+        level: 3u8,
+        prompt: "Fix the use-after-move error in snapshot_and_consume so it records the counter value before consuming it, and passes the test.",
+        opening_question: "When you pass 'move c' into consume, what happened to 'c' in the caller, and when should you clone vs read before moving?",
+        starter_code: "namespace card06;\n\npub struct Counter {\n    value: i64,\n}\n\npub fn consume(move c: Counter) -> i64 {\n    c.value\n}\n\npub fn snapshot_and_consume(move c: Counter) -> (i64, i64) {\n    // TODO: fix the use-after-move below\n    let n = consume(move c)\n    (c.value, n)\n}\n\ntest \"snapshot before consume\" {\n    let c = Counter { value: 10 }\n    let (before, consumed) = snapshot_and_consume(move c)\n    assert before == 10\n    assert consumed == 10\n}\n",
+    })
+
+    cards.push(Card {
+        id: "07-options-text",
+        pkg_name: "card07",
+        title: "Option and String Parsing",
+        track: "Stdlib",
+        level: 3u8,
+        prompt: "Implement parse_kv(line: str) -> Option<(str, str)> splitting on the first '=' character. Return .None if '=' is missing or key is empty.",
+        opening_question: "How does returning Option<(str, str)> differ from using 'fails { ... }', and how do you slice a Blood str safely at a byte index?",
+        starter_code: "namespace card07;\n\npub fn parse_kv(line: str) -> Option<(str, str)> {\n    // TODO: split on '=' using std.text.split_once(line, \"=\") inside try/catch.\n    // Return .None when '=' is missing or pair.before.len() == 0.\n    // Otherwise return .Some((pair.before, pair.after)).\n    .None\n}\n\ntest \"parse key value\" {\n    match parse_kv(\"mode=socratic\") {\n        .Some((k, v)) => {\n            assert k == \"mode\"\n            assert v == \"socratic\"\n        },\n        .None => assert false,\n    }\n    assert parse_kv(\"no_equals\") is .None\n    assert parse_kv(\"=empty_key\") is .None\n}\n",
+    })
+
+    cards.push(Card {
+        id: "08-services-layers",
+        pkg_name: "card08",
+        title: "Services and Layers (needs/provide)",
+        track: "Effects",
+        level: 4u8,
+        prompt: "Implement read_setting(path: str) that reads text from std.sys.Fs and fails with EmptySetting when the file content is empty.",
+        opening_question: "Why can this test exercise filesystem code without touching disk, and what role does 'provide { std.sys.MemFs }' play?",
+        starter_code: "namespace card08;\n\npub struct EmptySetting {}\n\npub fn read_setting(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EmptySetting } {\n    // TODO: read file text with std.sys.Fs.read_text(path)?\n    // If text.len() == 0, fail EmptySetting {}\n    // Otherwise return text\n    \"\"\n}\n\ntest \"memfs setting\" {\n    provide { std.sys.MemFs } {\n        std.sys.write_text(\"app.conf\", \"crimson\")?\n        let val = read_setting(\"app.conf\")?\n        assert val == \"crimson\"\n\n        std.sys.write_text(\"empty.conf\", \"\")?\n        let got_empty = try {\n            let _ = read_setting(\"empty.conf\")?\n            false\n        } catch {\n            EmptySetting => true,\n            _ => false,\n        }\n        assert got_empty\n    }\n}\n",
+    })
+
+    cards.push(Card {
+        id: "09-json-serde",
+        pkg_name: "card09",
+        title: "JSON Encode and Decode",
+        track: "Stdlib",
+        level: 4u8,
+        prompt: "Derive std.Json on Task and implement mark_done_json(raw: str) -> str fails { std.json.Bad } to decode a Task, set done = true, and re-encode.",
+        opening_question: "What does '@derive(std.Json)' generate for a struct, and why does std.json.decode declare 'fails { std.json.Bad }'?",
+        starter_code: "namespace card09;\n\n// TODO: add @derive(std.Json, std.Eq)\npub struct Task {\n    id: i64,\n    title: str,\n    done: bool,\n}\n\npub fn mark_done_json(raw: str) -> str fails { std.json.Bad } {\n    // TODO: decode Task with std.json.decode<Task>(raw)?, set done = true, return std.json.encode(t)\n    raw\n}\n\ntest \"task json roundtrip\" {\n    let input = \"{\\\"id\\\":7,\\\"title\\\":\\\"learn blood\\\",\\\"done\\\":false}\"\n    let out = mark_done_json(input)?\n    let decoded = std.json.decode<Task>(out)?\n    assert decoded.id == 7\n    assert decoded.title == \"learn blood\"\n    assert decoded.done\n}\n",
+    })
+
+    cards.push(Card {
+        id: "10-concurrency-tasks",
+        pkg_name: "card10",
+        title: "Structured Concurrency (Tasks)",
+        track: "Concurrency",
+        level: 5u8,
+        prompt: "Use Blood's 'all { ... }' in parallel_sum(a, b) to compute double(a) and triple(b) concurrently under std.tasks.Tasks, then sum them.",
+        opening_question: "Why does parallel_sum declare 'needs { std.tasks.Tasks }', and how does 'Tasks.Deterministic' make concurrency tests reproducible?",
+        starter_code: "namespace card10;\n\npriv fn double_val(x: u64) -> u64 { x * 2 }\npriv fn triple_val(y: u64) -> u64 { y * 3 }\n\npub fn parallel_sum(a: u64, b: u64) -> u64 needs { std.tasks.Tasks } {\n    // TODO: compute (double_val(a), triple_val(b)) using 'all { ... }' and return their sum\n    0\n}\n\ntest \"deterministic concurrent sum\" {\n    provide { std.tasks.Tasks.Deterministic } {\n        assert parallel_sum(10, 4) == 32\n        assert parallel_sum(0, 5) == 15\n    }\n}\n",
+    })
+
+
+    cards.push(Card {
+        id: "11-trinkey-solid-color",
+        pkg_name: "trinkey01",
+        title: "Trinkey 1: Solid Color",
+        track: "Trinkey LED Hardware",
+        level: 1u8,
+        prompt: "Trinkey LED Hardware, Exercise 1. Write pick_color() -> Rgb so it returns a color you like. Press 't' to test: all 4 LEDs on your Trinkey light up with your color. Keep each channel at 80 or below so the glow stays comfortable (channels above 120 are capped).",
+        opening_question: "Rgb is a struct with three u8 fields: r, g, and b. Which mix of red, green, and blue would make the color you want to see on the stick?",
+        starter_code: "namespace trinkey01;\n\n@derive(Copy)\npub struct Rgb {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\n// Return the color for all 4 Trinkey LEDs.\n// Keep r, g, and b at 80 or below for a comfortable glow.\npub fn pick_color() -> Rgb {\n    // TODO: return a non-black color, for example Rgb { r: 40, g: 0, b: 8 }\n    Rgb { r: 0, g: 0, b: 0 }\n}\n\ntest \"pick_color is a visible color\" {\n    let c = pick_color()\n    assert c.r > 0u8 || c.g > 0u8 || c.b > 0u8\n}\n\ntest \"pick_color stays comfortable (each channel 80 or below)\" {\n    let c = pick_color()\n    assert c.r <= 80u8\n    assert c.g <= 80u8\n    assert c.b <= 80u8\n}\n",
+    })
+
+    cards.push(Card {
+        id: "12-trinkey-chase",
+        pkg_name: "trinkey02",
+        title: "Trinkey 2: 4-LED Chase",
+        track: "Trinkey LED Hardware",
+        level: 2u8,
+        prompt: "Trinkey LED Hardware, Exercise 2. Write chase_frame(step: u64) -> Frame4 so exactly one LED is lit per step and the lit LED moves across the stick. Use step % 4 to loop 0, 1, 2, 3, or match step % 6 to bounce 0, 1, 2, 3, 2, 1. Press 't' to watch 16 frames chase across your Trinkey.",
+        opening_question: "If step keeps growing, how does step % 4 turn it into a repeating position from 0 to 3? What would change if you used step % 6 with a match instead?",
+        starter_code: "namespace trinkey02;\n\n@derive(Copy)\npub struct Rgb {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\npub struct Frame4 {\n    p0: Rgb,\n    p1: Rgb,\n    p2: Rgb,\n    p3: Rgb,\n}\n\n// Return the LED frame for this step of the chase.\n// Exactly one pixel should be lit, and it should move as step grows.\npub fn chase_frame(step: u64) -> Frame4 {\n    // TODO: let active = step % 4 (or bounce with match step % 6)\n    // TODO: light only the active pixel with a bright color (channels 80 or below)\n    let off = Rgb { r: 0, g: 0, b: 0 }\n    Frame4 { p0: off, p1: off, p2: off, p3: off }\n}\n\npriv fn is_lit(c: Rgb) -> bool {\n    c.r > 0u8 || c.g > 0u8 || c.b > 0u8\n}\n\npriv fn lit_count(f: Frame4) -> u64 {\n    let n = 0u64\n    if is_lit(f.p0) { n = n + 1u64 }\n    if is_lit(f.p1) { n = n + 1u64 }\n    if is_lit(f.p2) { n = n + 1u64 }\n    if is_lit(f.p3) { n = n + 1u64 }\n    n\n}\n\npriv fn lit_index(f: Frame4) -> u64 {\n    if is_lit(f.p0) { return 0u64 }\n    if is_lit(f.p1) { return 1u64 }\n    if is_lit(f.p2) { return 2u64 }\n    3u64\n}\n\npriv fn comfortable(c: Rgb) -> bool {\n    c.r <= 80u8 && c.g <= 80u8 && c.b <= 80u8\n}\n\ntest \"each chase frame lights exactly one LED\" {\n    for step in 0u64..12u64 {\n        assert lit_count(chase_frame(step)) == 1u64\n    }\n}\n\ntest \"the lit LED moves to a neighbor on every step\" {\n    for step in 0u64..12u64 {\n        let a = lit_index(chase_frame(step))\n        let b = lit_index(chase_frame(step + 1u64))\n        let diff = if a > b { a - b } else { b - a }\n        assert diff == 1u64\n    }\n}\n\ntest \"the chase visits every LED\" {\n    let seen = 0u64\n    for step in 0u64..6u64 {\n        let idx = lit_index(chase_frame(step))\n        if idx == 0u64 { seen = seen | 1u64 }\n        if idx == 1u64 { seen = seen | 2u64 }\n        if idx == 2u64 { seen = seen | 4u64 }\n        if idx == 3u64 { seen = seen | 8u64 }\n    }\n    assert seen == 15u64\n}\n\ntest \"chase colors stay comfortable\" {\n    for step in 0u64..6u64 {\n        let f = chase_frame(step)\n        assert comfortable(f.p0) && comfortable(f.p1) && comfortable(f.p2) && comfortable(f.p3)\n    }\n}\n",
+    })
+
+    cards.push(Card {
+        id: "13-trinkey-moods",
+        pkg_name: "trinkey03",
+        title: "Trinkey 3: Mood Modes",
+        track: "Trinkey LED Hardware",
+        level: 3u8,
+        prompt: "Trinkey LED Hardware, Exercise 3. Use the enum Mood { Calm, Focus, Alert, Blood } and a match in mood_frame(mood: Mood) -> Frame4 to give each mood its own 4-LED pattern. Each mood must look different, and Blood should glow red. Press 't' to cycle Calm, Focus, Alert, Blood twice on your Trinkey.",
+        opening_question: "Why does Blood make a match over an enum cover every variant, and how could you use that to make sure no mood is left without a pattern?",
+        starter_code: "namespace trinkey03;\n\n@derive(Copy)\npub struct Rgb {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\npub struct Frame4 {\n    p0: Rgb,\n    p1: Rgb,\n    p2: Rgb,\n    p3: Rgb,\n}\n\npub enum Mood {\n    Calm,\n    Focus,\n    Alert,\n    Blood,\n}\n\n// Map each mood to its own 4-LED pattern.\npub fn mood_frame(mood: Mood) -> Frame4 {\n    // TODO: match mood and return a different Frame4 for Calm, Focus, Alert, and Blood\n    let off = Rgb { r: 0, g: 0, b: 0 }\n    Frame4 { p0: off, p1: off, p2: off, p3: off }\n}\n\npriv fn brightness(c: Rgb) -> u64 {\n    c.r.to_u64() + c.g.to_u64() + c.b.to_u64()\n}\n\npriv fn frame_brightness(f: Frame4) -> u64 {\n    brightness(f.p0) + brightness(f.p1) + brightness(f.p2) + brightness(f.p3)\n}\n\npriv fn same_frame(a: Frame4, b: Frame4) -> bool {\n    a.p0.r == b.p0.r && a.p0.g == b.p0.g && a.p0.b == b.p0.b && a.p1.r == b.p1.r && a.p1.g == b.p1.g && a.p1.b == b.p1.b && a.p2.r == b.p2.r && a.p2.g == b.p2.g && a.p2.b == b.p2.b && a.p3.r == b.p3.r && a.p3.g == b.p3.g && a.p3.b == b.p3.b\n}\n\npriv fn comfortable(c: Rgb) -> bool {\n    c.r <= 80u8 && c.g <= 80u8 && c.b <= 80u8\n}\n\ntest \"every mood lights at least one LED\" {\n    assert frame_brightness(mood_frame(Mood.Calm)) > 0u64\n    assert frame_brightness(mood_frame(Mood.Focus)) > 0u64\n    assert frame_brightness(mood_frame(Mood.Alert)) > 0u64\n    assert frame_brightness(mood_frame(Mood.Blood)) > 0u64\n}\n\ntest \"each mood has its own pattern\" {\n    let calm = mood_frame(Mood.Calm)\n    let focus = mood_frame(Mood.Focus)\n    let alert = mood_frame(Mood.Alert)\n    let blood = mood_frame(Mood.Blood)\n    assert !same_frame(calm, focus)\n    assert !same_frame(calm, alert)\n    assert !same_frame(calm, blood)\n    assert !same_frame(focus, alert)\n    assert !same_frame(focus, blood)\n    assert !same_frame(alert, blood)\n}\n\ntest \"Blood mood glows red\" {\n    let f = mood_frame(Mood.Blood)\n    let red = f.p0.r.to_u64() + f.p1.r.to_u64() + f.p2.r.to_u64() + f.p3.r.to_u64()\n    let green = f.p0.g.to_u64() + f.p1.g.to_u64() + f.p2.g.to_u64() + f.p3.g.to_u64()\n    let blue = f.p0.b.to_u64() + f.p1.b.to_u64() + f.p2.b.to_u64() + f.p3.b.to_u64()\n    assert red > green\n    assert red > blue\n}\n\ntest \"mood colors stay comfortable\" {\n    let moods = [mood_frame(Mood.Calm), mood_frame(Mood.Focus), mood_frame(Mood.Alert), mood_frame(Mood.Blood)]\n    for f in moods {\n        assert comfortable(f.p0) && comfortable(f.p1) && comfortable(f.p2) && comfortable(f.p3)\n    }\n}\n",
+    })
+
+    cards
+}
+
+/// Finds the index of a card by id, or None.
+pub fn find_card_index(cards: [Card], id: str) -> Option<u64> {
+    let n = cards.len()
+    for i in 0..n {
+        if cards[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}

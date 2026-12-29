@@ -1,0 +1,538 @@
+namespace blood_tutor;
+
+/// Syntax token kind for VS Code-style Blood highlighting.
+@derive(std.Eq, std.Show, Copy)
+pub enum TokKind {
+    Plain,
+    Keyword,
+    TypeName,
+    FuncName,
+    StringLit,
+    NumberLit,
+    Comment,
+}
+
+/// One byte-ranged token span within a single logical Blood line.
+@derive(std.Eq, std.Show)
+pub struct CodeSpan {
+    kind: TokKind,
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+priv fn hl_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= n || end <= start {
+        return ""
+    }
+    let hi = if end > n { n } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    b.push_str_range(s, start, hi - start)
+    b.into_str_lossy()
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_blood_keyword(w: str) -> bool {
+    w == "namespace" || w == "fn" || w == "pub" || w == "priv"
+        || w == "let" || w == "mut" || w == "move"
+        || w == "struct" || w == "enum" || w == "match"
+        || w == "if" || w == "else" || w == "return"
+        || w == "for" || w == "while" || w == "in"
+        || w == "break" || w == "continue"
+        || w == "test" || w == "assert"
+        || w == "import" || w == "use"
+        || w == "fails" || w == "fail" || w == "needs" || w == "provide"
+        || w == "try" || w == "catch"
+        || w == "true" || w == "false"
+        || w == "const" || w == "type"
+        || w == "service" || w == "layer" || w == "trait" || w == "impl"
+        || w == "defer" || w == "is"
+        || w == "all" || w == "race" || w == "race_ok"
+        || w == "async" || w == "await" || w == "spawn"
+}
+
+priv fn is_blood_builtin_type(w: str) -> bool {
+    w == "i8" || w == "i16" || w == "i32" || w == "i64"
+        || w == "u8" || w == "u16" || w == "u32" || w == "u64"
+        || w == "usize" || w == "isize"
+        || w == "f32" || w == "f64"
+        || w == "bool" || w == "str" || w == "char" || w == "Self"
+}
+
+/// Tokenizes one Blood source line into contiguous byte-ranged CodeSpans.
+pub fn tokenize_blood_line(line: str) -> Vec<CodeSpan> {
+    let out = Vec.new<CodeSpan>()
+    let n = line.len()
+    let i = 0u64
+    let prev_was_fn = false
+
+    while i < n {
+        let b = line.byte(i)
+
+        // Line comment: // ...
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+            out.push(CodeSpan {
+                kind: TokKind.Comment,
+                start: i,
+                end: n,
+                text: hl_slice(line, i, n),
+            })
+            break
+        }
+
+        // Double-quoted string literal
+        if b == 34u8 {
+            let start = i
+            i = i + 1u64
+            while i < n {
+                let c = line.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i = i + 2u64
+                } else if c == 34u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+            out.push(CodeSpan {
+                kind: TokKind.StringLit,
+                start,
+                end: i,
+                text: hl_slice(line, start, i),
+            })
+            prev_was_fn = false
+            continue
+        }
+
+        // Single-quoted char literal
+        if b == 39u8 {
+            let start = i
+            i = i + 1u64
+            while i < n {
+                let c = line.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i = i + 2u64
+                } else if c == 39u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+            out.push(CodeSpan {
+                kind: TokKind.StringLit,
+                start,
+                end: i,
+                text: hl_slice(line, start, i),
+            })
+            prev_was_fn = false
+            continue
+        }
+
+        // Numeric literal
+        if is_digit(b) {
+            let start = i
+            i = i + 1u64
+            while i < n {
+                let c = line.byte(i)
+                if is_ident_cont(c) || c == 46u8 {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            out.push(CodeSpan {
+                kind: TokKind.NumberLit,
+                start,
+                end: i,
+                text: hl_slice(line, start, i),
+            })
+            prev_was_fn = false
+            continue
+        }
+
+        // Identifier / keyword / type / function name
+        if is_ident_start(b) {
+            let start = i
+            i = i + 1u64
+            while i < n && is_ident_cont(line.byte(i)) {
+                i = i + 1u64
+            }
+            let word = hl_slice(line, start, i)
+            let next_is_call = i < n && line.byte(i) == 40u8
+            let is_pascal = word.len() > 0 && word.byte(0u64) >= 65u8 && word.byte(0u64) <= 90u8
+
+            let kind = if is_blood_keyword(word) {
+                TokKind.Keyword
+            } else if prev_was_fn || next_is_call {
+                if is_pascal && !prev_was_fn { TokKind.TypeName } else { TokKind.FuncName }
+            } else if is_blood_builtin_type(word) || is_pascal {
+                TokKind.TypeName
+            } else {
+                TokKind.Plain
+            }
+            let is_fn = word == "fn"
+            out.push(CodeSpan { kind, start, end: i, text: word })
+            prev_was_fn = is_fn
+            continue
+        }
+
+        // Whitespace or punctuation run
+        let start = i
+        i = i + 1u64
+        while i < n {
+            let c = line.byte(i)
+            if is_ident_start(c) || is_digit(c) || c == 34u8 || c == 39u8
+                || (c == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8) {
+                break
+            }
+            i = i + 1u64
+        }
+        let seg = hl_slice(line, start, i)
+        // Keep prev_was_fn across whitespace and '.' (for methods like Rect.area)
+        let only_ws_or_dot = true
+        for k in 0..seg.len() {
+            let ch = seg.byte(k)
+            if ch != 32u8 && ch != 9u8 && ch != 46u8 {
+                only_ws_or_dot = false
+                break
+            }
+        }
+        if !only_ws_or_dot {
+            prev_was_fn = false
+        }
+        out.push(CodeSpan { kind: TokKind.Plain, start, end: i, text: seg })
+    }
+    out
+}
+
+/// Maps a Blood TokKind to a VS Code-inspired dark crimson/ember terminal Style.
+pub fn blood_tok_style(kind: TokKind, th: tui.Theme, bg: tui.Color) -> tui.Style {
+    let is_tc = th.depth is terminal.ColorDepth.Truecolor
+    if !is_tc {
+        return match kind {
+            TokKind.Keyword => tui.Style { foreground: th.accent.foreground, background: bg, bold: true },
+            TokKind.TypeName => tui.Style { foreground: th.ok.foreground, background: bg },
+            TokKind.FuncName => tui.Style { foreground: th.warn.foreground, background: bg, bold: true },
+            TokKind.StringLit => tui.Style { foreground: th.link.foreground, background: bg },
+            TokKind.NumberLit => tui.Style { foreground: th.warn.foreground, background: bg },
+            TokKind.Comment => tui.Style { foreground: th.faint.foreground, background: bg, italic: true },
+            TokKind.Plain => tui.Style { foreground: th.text.foreground, background: bg },
+        }
+    }
+    match kind {
+        TokKind.Keyword => tui.Style { foreground: tui.Color.hex(0xFF5D73u32), background: bg, bold: true },
+        TokKind.TypeName => tui.Style { foreground: tui.Color.hex(0x64DFDFu32), background: bg },
+        TokKind.FuncName => tui.Style { foreground: tui.Color.hex(0xF6BD60u32), background: bg, bold: true },
+        TokKind.StringLit => tui.Style { foreground: tui.Color.hex(0x95D5B2u32), background: bg },
+        TokKind.NumberLit => tui.Style { foreground: tui.Color.hex(0xC792EAu32), background: bg },
+        TokKind.Comment => tui.Style { foreground: tui.Color.hex(0x7F737Bu32), background: bg, italic: true },
+        TokKind.Plain => tui.Style { foreground: th.text.foreground, background: bg },
+    }
+}
+
+/// Inline Markdown span style for the Socratic Tutor pane.
+@derive(std.Eq, std.Show, Copy)
+pub enum MdSpanKind {
+    Plain,
+    Bold,
+    Italic,
+    Code,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MdSpan {
+    kind: MdSpanKind,
+    text: str,
+}
+
+/// Block-level Markdown line kind for the Socratic Tutor pane.
+@derive(std.Eq, std.Show, Copy)
+pub enum MdLineKind {
+    Text,
+    Heading,
+    Bullet,
+    CodeBlock,
+    Blank,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MdLine {
+    kind: MdLineKind,
+    text: str,
+}
+
+priv fn starts_with_fence(trimmed: str) -> bool {
+    trimmed.len() >= 3u64
+        && trimmed.byte(0u64) == 96u8
+        && trimmed.byte(1u64) == 96u8
+        && trimmed.byte(2u64) == 96u8
+}
+
+/// Parses block-level Markdown into typed lines (headings, bullets, fenced code blocks, text).
+/// Streaming-safe: unclosed fences simply style remaining lines as CodeBlock without panicking.
+pub fn parse_markdown_lines(raw: str) -> Vec<MdLine> {
+    let out = Vec.new<MdLine>()
+    let lines = std.text.lines(raw)
+    let n = lines.len()
+    let in_code = false
+
+    for i in 0..n {
+        let line = lines[i]
+        let trimmed = std.text.trim(line)
+        if starts_with_fence(trimmed) {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            out.push(MdLine { kind: MdLineKind.CodeBlock, text: line.clone() })
+            continue
+        }
+        if trimmed.len() == 0u64 {
+            out.push(MdLine { kind: MdLineKind.Blank, text: "" })
+            continue
+        }
+        // Heading: # / ## / ### / ####
+        if trimmed.byte(0u64) == 35u8 {
+            let h = 0u64
+            while h < trimmed.len() && trimmed.byte(h) == 35u8 {
+                h = h + 1u64
+            }
+            if h < trimmed.len() && trimmed.byte(h) == 32u8 {
+                let title = std.text.trim(hl_slice(trimmed, h + 1u64, trimmed.len()))
+                out.push(MdLine { kind: MdLineKind.Heading, text: title })
+                continue
+            }
+        }
+        // Bullet: "- " or "* "
+        if trimmed.len() >= 2u64
+            && (trimmed.byte(0u64) == 45u8 || trimmed.byte(0u64) == 42u8)
+            && trimmed.byte(1u64) == 32u8 {
+            let item = hl_slice(trimmed, 2u64, trimmed.len())
+            out.push(MdLine { kind: MdLineKind.Bullet, text: item })
+            continue
+        }
+        out.push(MdLine { kind: MdLineKind.Text, text: line.clone() })
+    }
+    out
+}
+
+priv fn find_byte_from(s: str, from: u64, target: u8) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_double_star_from(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i + 1u64 < n {
+        if s.byte(i) == 42u8 && s.byte(i + 1u64) == 42u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parses inline Markdown (**bold**, *italic*, `code`) into styled spans.
+/// Streaming-safe: unclosed markers are emitted as plain text with zero panics.
+pub fn parse_inline_markdown(line: str) -> Vec<MdSpan> {
+    let out = Vec.new<MdSpan>()
+    let n = line.len()
+    let i = 0u64
+    let plain_start = 0u64
+
+    while i < n {
+        let b = line.byte(i)
+
+        // Inline code: `...`
+        if b == 96u8 {
+            match find_byte_from(line, i + 1u64, 96u8) {
+                .Some(end_idx) => {
+                    if i > plain_start {
+                        out.push(MdSpan { kind: MdSpanKind.Plain, text: hl_slice(line, plain_start, i) })
+                    }
+                    if end_idx > i + 1u64 {
+                        out.push(MdSpan { kind: MdSpanKind.Code, text: hl_slice(line, i + 1u64, end_idx) })
+                    }
+                    i = end_idx + 1u64
+                    plain_start = i
+                    continue
+                },
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        }
+
+        // Bold: **...**
+        if b == 42u8 && i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+            match find_double_star_from(line, i + 2u64) {
+                .Some(end_idx) => {
+                    if i > plain_start {
+                        out.push(MdSpan { kind: MdSpanKind.Plain, text: hl_slice(line, plain_start, i) })
+                    }
+                    if end_idx > i + 2u64 {
+                        out.push(MdSpan { kind: MdSpanKind.Bold, text: hl_slice(line, i + 2u64, end_idx) })
+                    }
+                    i = end_idx + 2u64
+                    plain_start = i
+                    continue
+                },
+                .None => {
+                    i = i + 2u64
+                    continue
+                },
+            }
+        }
+
+        // Italic: *...*
+        if b == 42u8 {
+            match find_byte_from(line, i + 1u64, 42u8) {
+                .Some(end_idx) => {
+                    if end_idx > i + 1u64 {
+                        if i > plain_start {
+                            out.push(MdSpan { kind: MdSpanKind.Plain, text: hl_slice(line, plain_start, i) })
+                        }
+                        out.push(MdSpan { kind: MdSpanKind.Italic, text: hl_slice(line, i + 1u64, end_idx) })
+                        i = end_idx + 1u64
+                        plain_start = i
+                        continue
+                    }
+                    i = i + 1u64
+                    continue
+                },
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        }
+
+        i = i + 1u64
+    }
+
+    if plain_start < n {
+        out.push(MdSpan { kind: MdSpanKind.Plain, text: hl_slice(line, plain_start, n) })
+    }
+    if out.len() == 0u64 {
+        out.push(MdSpan { kind: MdSpanKind.Plain, text: "" })
+    }
+    out
+}
+
+/// Emits syntax-highlighted spans for one visual code slice [vl.start_byte, vl.end_byte),
+/// with optional Edit-mode crimson cursor cell highlight at cursor_abs_col.
+pub fn emit_highlighted_code_row<Msg>(
+    mut v: tui.View<Msg>,
+    prefix: str,
+    prefix_st: tui.Style,
+    tokens: [CodeSpan],
+    vl: VisualLine,
+    show_cursor: bool,
+    cursor_abs_col: u64,
+    th: tui.Theme,
+    bg: tui.Color,
+) {
+    let cur_cell_st = tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true }
+    let cursor_drawn = false
+
+    v.rich { v =>
+        if prefix.len() > 0u64 {
+            v.span(prefix, prefix_st)
+        }
+        let tn = tokens.len()
+        for ti in 0..tn {
+            let tok = tokens[ti]
+            if tok.end <= vl.start_byte || tok.start >= vl.end_byte {
+                continue
+            }
+            let seg_s = if tok.start < vl.start_byte { vl.start_byte } else { tok.start }
+            let seg_e = if tok.end > vl.end_byte { vl.end_byte } else { tok.end }
+            if seg_e <= seg_s {
+                continue
+            }
+            let local_s = seg_s - tok.start
+            let local_e = seg_e - tok.start
+            let seg_txt = hl_slice(tok.text, local_s, local_e)
+            let st = blood_tok_style(tok.kind, th, bg)
+
+            if show_cursor && !cursor_drawn && cursor_abs_col >= seg_s && cursor_abs_col < seg_e {
+                let off = cursor_abs_col - seg_s
+                let (before, cur_ch, after) = split_line_at_cursor(seg_txt, off)
+                if before.len() > 0u64 {
+                    v.span(terminal.sanitize(before), st)
+                }
+                v.span(terminal.sanitize(cur_ch), cur_cell_st)
+                if after.len() > 0u64 {
+                    v.span(terminal.sanitize(after), st)
+                }
+                cursor_drawn = true
+            } else {
+                v.span(terminal.sanitize(seg_txt), st)
+            }
+        }
+        if show_cursor && !cursor_drawn {
+            v.span(" ", cur_cell_st)
+        }
+    }
+}
+
+/// Emits one inline-Markdown-styled line with a leading prefix (indent or bullet).
+pub fn emit_markdown_inline_row<Msg>(
+    mut v: tui.View<Msg>,
+    prefix: str,
+    prefix_st: tui.Style,
+    text: str,
+    th: tui.Theme,
+) {
+    let is_tc = th.depth is terminal.ColorDepth.Truecolor
+    let plain_st = tui.Style { foreground: th.text.foreground }
+    let bold_st = tui.Style {
+        foreground: if is_tc { tui.Color.hex(0xFFFFFFu32) } else { th.text.foreground },
+        bold: true,
+    }
+    let italic_st = tui.Style { foreground: th.quiet.foreground, italic: true }
+    let code_st = tui.Style {
+        foreground: if is_tc { tui.Color.hex(0xF6BD60u32) } else { th.warn.foreground },
+        background: if is_tc { tui.Color.hex(0x2A2126u32) } else { th.raised },
+    }
+    let spans = parse_inline_markdown(text)
+    let sn = spans.len()
+    v.rich { v =>
+        if prefix.len() > 0u64 {
+            v.span(prefix, prefix_st)
+        }
+        for si in 0..sn {
+            let sp = spans[si]
+            let st = match sp.kind {
+                MdSpanKind.Plain => plain_st,
+                MdSpanKind.Bold => bold_st,
+                MdSpanKind.Italic => italic_st,
+                MdSpanKind.Code => code_st,
+            }
+            v.span(terminal.sanitize(sp.text), st)
+        }
+    }
+}

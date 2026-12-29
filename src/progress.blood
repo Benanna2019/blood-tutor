@@ -1,0 +1,145 @@
+namespace blood_tutor;
+
+/// Persistent mastery state for one card.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CardProgress {
+    id: str,
+    mastered: bool = false,
+    attempts: u64 = 0u64,
+    last_passed: u64 = 0u64,
+    last_failed: u64 = 0u64,
+}
+
+/// Root JSON document saved to ~/.blood-tutor/progress.json.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProgressStore {
+    version: u64 = 1u64,
+    cards: Vec<CardProgress> = [],
+}
+
+pub fn ProgressStore.empty() -> ProgressStore {
+    ProgressStore { version: 1u64, cards: Vec.new<CardProgress>() }
+}
+
+pub fn ProgressStore.is_mastered(s: ProgressStore, card_id: str) -> bool {
+    let n = s.cards.len()
+    for i in 0..n {
+        if s.cards[i].id == card_id {
+            return s.cards[i].mastered
+        }
+    }
+    false
+}
+
+pub fn ProgressStore.attempts_for(s: ProgressStore, card_id: str) -> u64 {
+    let n = s.cards.len()
+    for i in 0..n {
+        if s.cards[i].id == card_id {
+            return s.cards[i].attempts
+        }
+    }
+    0u64
+}
+
+pub fn ProgressStore.mastered_count(s: ProgressStore) -> u64 {
+    let count = 0u64
+    let n = s.cards.len()
+    for i in 0..n {
+        if s.cards[i].mastered {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn ProgressStore.record_run(mut s: ProgressStore, card_id: str, passed_all: bool, passed: u64, failed: u64) {
+    let n = s.cards.len()
+    for i in 0..n {
+        if s.cards[i].id == card_id {
+            s.cards[i].attempts = s.cards[i].attempts + 1u64
+            s.cards[i].last_passed = passed
+            s.cards[i].last_failed = failed
+            if passed_all {
+                s.cards[i].mastered = true
+            }
+            return
+        }
+    }
+    s.cards.push(CardProgress {
+        id: card_id.clone(),
+        mastered: passed_all,
+        attempts: 1u64,
+        last_passed: passed,
+        last_failed: failed,
+    })
+}
+
+pub fn encode_progress(s: ProgressStore) -> str {
+    std.json.encode(s)
+}
+
+pub fn decode_progress(raw: str) -> ProgressStore fails { std.json.Bad } {
+    std.json.decode<ProgressStore>(raw)?
+}
+
+pub fn load_progress(path: str) -> ProgressStore needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return ProgressStore.empty(),
+    }
+    try {
+        decode_progress(raw)?
+    } catch {
+        _ => ProgressStore.empty(),
+    }
+}
+
+pub fn save_progress(path: str, s: ProgressStore) -> bool needs { std.sys.Fs } {
+    let payload = encode_progress(s)
+    let bytes = std.bytes.of_str(payload)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Optional Convex sync push via curl when BLOOD_TUTOR_CONVEX_URL is set.
+/// Runs with a short 5-second timeout so offline use is never blocked.
+pub fn sync_convex_push(convex_url: str, s: ProgressStore) -> str needs { std.sys.Process } {
+    if convex_url.len() == 0 {
+        return ""
+    }
+    let payload = encode_progress(s)
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: [
+            "-fsS",
+            "--max-time",
+            "5",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            payload,
+            convex_url.clone(),
+        ],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 6_000_000_000u64,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => return "Convex sync: offline (saved locally)",
+    }
+    if res.status is .Code { code: 0u8 } {
+        "Convex sync: ok"
+    } else {
+        "Convex sync: skipped (saved locally)"
+    }
+}

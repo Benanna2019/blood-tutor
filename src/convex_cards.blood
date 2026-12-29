@@ -1,0 +1,220 @@
+namespace blood_tutor;
+
+/// The Convex learning track: Socratic cards about Convex fundamentals.
+/// The exercise runner cannot run TypeScript, so each card's file is a notes
+/// page. The learner does the hands-on steps in a scratch Convex project
+/// (~/convex-scratch, with 'npx convex dev') and writes an answer after ANSWER:.
+pub fn convex_cards() -> Vec<Card> {
+    let cards = Vec.new<Card>()
+
+    cards.push(Card {
+        id: "convex-01-setup",
+        pkg_name: "convex01",
+        title: "Convex 1: Setup and the Big Picture",
+        track: "Convex Setup",
+        level: 1u8,
+        prompt: "Set up a scratch Convex project and learn what Convex is: a backend where your database, server functions, and live updates live together. Hands-on: mkdir -p ~/convex-scratch && cd ~/convex-scratch && npm init -y && npm install convex && npx convex dev (log in, create a project, leave it running). Press 'e' to write notes, 't' to check them, 'a' to ask the tutor.",
+        opening_question: "Before we start: what do you think happens today between a browser, a server, and a database when a page loads a list of items?",
+        starter_code: "Convex 1: Setup and the Big Picture\n\nHands-on (run in a terminal, outside this app):\n  mkdir -p ~/convex-scratch && cd ~/convex-scratch\n  npm init -y\n  npm install convex\n  npx convex dev\nLog in when asked, create a new project, and leave 'npx convex dev' running.\nIt creates the convex/ folder and convex/_generated/.\n\nThink about:\n  - What lives in the convex/ folder?\n  - Where does your data live: in the cloud, or in a local dev deployment?\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-02-schema",
+        pkg_name: "convex02",
+        title: "Convex 2: Schema and Tables",
+        track: "Convex Data",
+        level: 1u8,
+        prompt: "Define your data shape in convex/schema.ts with defineSchema, defineTable, and validators from convex/values (v.string(), v.number(), v.optional(...), v.id(\"table\")). Hands-on: add a 'tasks' table with text (string), done (boolean), and an optional priority (number). Save and watch 'npx convex dev' accept the schema.",
+        opening_question: "Why might you want the database itself to reject a document whose 'done' field is the string \"yes\" instead of a boolean?",
+        starter_code: "Convex 2: Schema and Tables\n\nHands-on in ~/convex-scratch:\n  Create convex/schema.ts:\n\n    import { defineSchema, defineTable } from \"convex/server\";\n    import { v } from \"convex/values\";\n\n    export default defineSchema({\n      tasks: defineTable({\n        text: v.string(),\n        done: v.boolean(),\n        priority: v.optional(v.number()),\n      }),\n    });\n\n  Save, and check the 'npx convex dev' output for schema errors.\n  Try changing done to v.string() and back, and notice what the generated types do.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-03-mutations",
+        pkg_name: "convex03",
+        title: "Convex 3: Mutations Write Data",
+        track: "Convex Functions",
+        level: 2u8,
+        prompt: "Mutations change data and run as a transaction. Hands-on: in convex/tasks.ts export a mutation 'create' with args { text: v.string() } that calls ctx.db.insert(\"tasks\", { text: args.text, done: false }). Run it from the dashboard (npx convex dashboard) or with: npx convex run tasks:create '{\"text\":\"Learn Convex\"}'.",
+        opening_question: "If a mutation inserts two documents and then throws an error, what do you expect to find in the table afterwards, and why?",
+        starter_code: "Convex 3: Mutations Write Data\n\nHands-on in ~/convex-scratch, create convex/tasks.ts:\n\n    import { mutation } from \"./_generated/server\";\n    import { v } from \"convex/values\";\n\n    export const create = mutation({\n      args: { text: v.string() },\n      handler: async (ctx, args) => {\n        return await ctx.db.insert(\"tasks\", { text: args.text, done: false });\n      },\n    });\n\n  Run it:  npx convex run tasks:create '{\"text\":\"Learn Convex\"}'\n  Then add 'toggle' (ctx.db.patch) and 'remove' (ctx.db.delete) mutations.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-04-queries",
+        pkg_name: "convex04",
+        title: "Convex 4: Queries Read Data",
+        track: "Convex Functions",
+        level: 2u8,
+        prompt: "Queries read data and never write it. Hands-on: in convex/tasks.ts export a query 'list' with args {} whose handler returns ctx.db.query(\"tasks\").order(\"desc\").take(50). Run it with: npx convex run tasks:list. Then add a query 'get' that takes an id and uses ctx.db.get.",
+        opening_question: "Why do you think Convex splits reading (queries) and writing (mutations) into two kinds of functions instead of one?",
+        starter_code: "Convex 4: Queries Read Data\n\nHands-on in ~/convex-scratch, add to convex/tasks.ts:\n\n    import { query } from \"./_generated/server\";\n\n    export const list = query({\n      args: {},\n      handler: async (ctx) => {\n        return await ctx.db.query(\"tasks\").order(\"desc\").take(50);\n      },\n    });\n\n  Run it:  npx convex run tasks:list\n  Add 'get' with args { id: v.id(\"tasks\") } that returns ctx.db.get(args.id).\n  Try calling ctx.db.insert inside a query and read the error.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-05-indexes",
+        pkg_name: "convex05",
+        title: "Convex 5: Indexes",
+        track: "Convex Data",
+        level: 3u8,
+        prompt: "Indexes make lookups fast and ordered. Hands-on: in convex/schema.ts add .index(\"by_done\", [\"done\"]) to the tasks table. Then write a query 'listByDone' with args { done: v.boolean() } that uses .withIndex(\"by_done\", (q) => q.eq(\"done\", args.done)). Compare it with filtering in JavaScript after .collect().",
+        opening_question: "If your tasks table grows to a million rows, what is the difference between reading every row and filtering, versus asking the database for only the rows where done is false?",
+        starter_code: "Convex 5: Indexes\n\nHands-on in ~/convex-scratch:\n  In convex/schema.ts change the tasks table to:\n    tasks: defineTable({ ... }).index(\"by_done\", [\"done\"]),\n\n  Add to convex/tasks.ts:\n    export const listByDone = query({\n      args: { done: v.boolean() },\n      handler: async (ctx, args) => {\n        return await ctx.db\n          .query(\"tasks\")\n          .withIndex(\"by_done\", (q) => q.eq(\"done\", args.done))\n          .collect();\n      },\n    });\n\n  Every Convex table also has built-in indexes: by_id and by_creation_time.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-06-reactivity",
+        pkg_name: "convex06",
+        title: "Convex 6: Reactivity and Live Updates",
+        track: "Convex Reactivity",
+        level: 3u8,
+        prompt: "Convex queries are reactive: when the data a query read changes, subscribed clients get the new result automatically. Hands-on: open the dashboard data view, then run tasks:create in another terminal and watch the list update without refreshing. Think about which reads the query depends on.",
+        opening_question: "In a typical REST app, how does the browser find out that someone else added a task? What would you have to build yourself?",
+        starter_code: "Convex 6: Reactivity and Live Updates\n\nHands-on:\n  1. Open the dashboard:  npx convex dashboard\n  2. Look at the tasks table, or run tasks:list in the Functions tab.\n  3. In another terminal:  npx convex run tasks:create '{\"text\":\"Watch me appear\"}'\n  4. Notice the dashboard updates without a refresh.\n\nThink about: Convex tracks which documents and index ranges a query read.\nWhen a mutation changes any of them, the query reruns and pushes the result.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-07-actions",
+        pkg_name: "convex07",
+        title: "Convex 7: Actions and the Outside World",
+        track: "Convex Functions",
+        level: 4u8,
+        prompt: "Actions can call external APIs (fetch) and are not transactions. They cannot touch ctx.db directly; they call queries and mutations with ctx.runQuery and ctx.runMutation. Hands-on: write an action in convex/github.ts that fetches a public GitHub repo and returns its star count, then store the result by calling a mutation.",
+        opening_question: "Why might Convex refuse to let an action read and write the database directly, the way a mutation can?",
+        starter_code: "Convex 7: Actions and the Outside World\n\nHands-on in ~/convex-scratch, create convex/github.ts:\n\n    import { action } from \"./_generated/server\";\n\n    export const repoStars = action({\n      args: {},\n      handler: async (ctx) => {\n        const res = await fetch(\"https://api.github.com/repos/get-convex/convex-js\", {\n          headers: { \"User-Agent\": \"convex-scratch\" },\n        });\n        const data = await res.json();\n        return data.stargazers_count;\n      },\n    });\n\n  Run it:  npx convex run github:repoStars\n  Then store the result by calling a mutation with ctx.runMutation.\n  Node built-ins need a \"use node\"; directive at the top of the action file.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-08-auth",
+        pkg_name: "convex08",
+        title: "Convex 8: Auth and Access Checks",
+        track: "Convex Auth",
+        level: 4u8,
+        prompt: "Convex functions learn who is calling through ctx.auth.getUserIdentity(). Convex does not log users in itself; an auth provider (Convex Auth, Clerk, Auth0, or another OIDC provider) issues the token. Hands-on: in a query, read the identity and return null when nobody is signed in. Plan how a tasks row could belong to one user.",
+        opening_question: "If a client sends a userId as an argument, why is that not enough to decide what data the caller may see?",
+        starter_code: "Convex 8: Auth and Access Checks\n\nHands-on in ~/convex-scratch, add to convex/tasks.ts:\n\n    export const whoAmI = query({\n      args: {},\n      handler: async (ctx) => {\n        const identity = await ctx.auth.getUserIdentity();\n        if (identity === null) {\n          return null;\n        }\n        return identity.tokenIdentifier;\n      },\n    });\n\n  Without an auth provider configured, whoAmI returns null. That is expected.\n  Design: add owner: v.string() to tasks, store identity.tokenIdentifier there,\n  and filter each user's tasks with an index by_owner.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-09-scheduling",
+        pkg_name: "convex09",
+        title: "Convex 9: Scheduling and Cron Jobs",
+        track: "Convex Functions",
+        level: 4u8,
+        prompt: "Mutations and actions can schedule other functions with ctx.scheduler.runAfter(delayMs, internal.file.fn, args) or runAt. Cron jobs live in convex/crons.ts. Hands-on: define an internal mutation that archives done tasks, schedule it, and add a daily cron. Internal functions cannot be called from clients.",
+        opening_question: "Why would you want a scheduled function to be internal rather than callable by any client?",
+        starter_code: "Convex 9: Scheduling and Cron Jobs\n\nHands-on in ~/convex-scratch:\n  Inside a mutation handler:\n    await ctx.scheduler.runAfter(0, internal.tasks.archiveDone, {});\n\n  Create convex/crons.ts:\n    import { cronJobs } from \"convex/server\";\n    import { internal } from \"./_generated/api\";\n    const crons = cronJobs();\n    crons.daily(\"archive done tasks\", { hourUTC: 8, minuteUTC: 0 }, internal.tasks.archiveDone, {});\n    export default crons;\n\n  Define archiveDone with internalMutation from ./_generated/server.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-10-components",
+        pkg_name: "convex10",
+        title: "Convex 10: Components",
+        track: "Convex Components",
+        level: 5u8,
+        prompt: "Convex components are packaged backend building blocks (for example rate limiting, presence, or a sharded counter) with their own tables and functions, isolated from your app's tables. Hands-on: npm install @convex-dev/rate-limiter, create convex/convex.config.ts that calls app.use(rateLimiter), then use it from a mutation. Read the component README for the exact API.",
+        opening_question: "What problems does it solve if a library can own its own tables that your app's functions cannot read or write directly?",
+        starter_code: "Convex 10: Components\n\nHands-on in ~/convex-scratch:\n  npm install @convex-dev/rate-limiter\n\n  Create convex/convex.config.ts:\n    import { defineApp } from \"convex/server\";\n    import rateLimiter from \"@convex-dev/rate-limiter/convex.config\";\n    const app = defineApp();\n    app.use(rateLimiter);\n    export default app;\n\n  Then follow the component README to create a RateLimiter and call limit(ctx, ...).\n  Look in the dashboard: component data lives in its own namespace.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards.push(Card {
+        id: "convex-11-capstone",
+        pkg_name: "convex11",
+        title: "Convex 11: Capstone, a Small Live App",
+        track: "Convex Capstone",
+        level: 5u8,
+        prompt: "Put it together: build a tiny task list backend in ~/convex-scratch with a schema, an index, create/toggle/remove mutations, a reactive list query, and an owner check. Then explain your design to the tutor with 'a'. The tutor will ask questions rather than grade for you.",
+        opening_question: "Which piece of your design are you least sure about, and what question would you ask to test it?",
+        starter_code: "Convex 11: Capstone, a Small Live App\n\nBuild in ~/convex-scratch:\n  [ ] schema.ts: tasks with text, done, owner, and an index\n  [ ] mutations: create, toggle, remove (each checks the caller)\n  [ ] query: listMine, reactive, using the index\n  [ ] optional: an action that calls an external API\n  [ ] optional: a cron that archives old done tasks\n\nTest each function with npx convex run and watch the dashboard.\n\nANSWER:\n(write your answer here)\n",
+    })
+
+    cards
+}
+
+/// True for cards in the Convex learning track.
+pub fn is_convex_card(card: Card) -> bool {
+    card.id.starts_with("convex-")
+}
+
+/// Picks the deck for a topic name. "convex" selects the Convex track;
+/// anything else (including "blood" and "") selects the Blood deck.
+pub fn cards_for_topic(topic: str) -> Vec<Card> {
+    if topic == "convex" {
+        return convex_cards()
+    }
+    default_cards()
+}
+
+/// Normalizes a topic argument. Returns "" for an unknown topic.
+pub fn normalize_topic(topic: str) -> str {
+    let t = std.text.trim(topic)
+    if t == "convex" || t == "Convex" {
+        return "convex"
+    }
+    if t == "blood" || t == "Blood" || t == "" {
+        return "blood"
+    }
+    ""
+}
+
+/// Text after the first "ANSWER:" marker, trimmed, ignoring the placeholder line.
+pub fn convex_answer_text(notes: str) -> str {
+    let idx = try {
+        notes.find("ANSWER:")?
+    } catch {
+        _ => return "",
+    }
+    let start = idx + 7u64
+    if start >= notes.len() {
+        return ""
+    }
+    let tail = notes[start..notes.len()]
+    let kept = std.bytes.Bytes.new()
+    let lines = tail.lines()
+    let n = lines.len()
+    for i in 0..n {
+        let line = std.text.trim(lines[i])
+        if line == "(write your answer here)" {
+            continue
+        }
+        kept.push_str(line)
+        kept.push_str("\n")
+    }
+    std.text.trim(kept.into_str_lossy())
+}
+
+/// Checks a Convex card's notes. Passes once the learner wrote an answer
+/// after ANSWER:. This records self-reported completion; the tutor checks
+/// understanding in dialogue.
+pub fn check_convex_notes(card: Card, notes: str) -> TestRunResult {
+    let answer = convex_answer_text(notes)
+    let cases = Vec.new<TestCaseResult>()
+    if answer.len() >= 20u64 {
+        cases.push(TestCaseResult { name: "answer written after ANSWER:", passed: true, detail: "pass" })
+        return TestRunResult {
+            ran: true,
+            ok: true,
+            passed: 1u64,
+            failed: 0u64,
+            refused: 0u64,
+            picked: 1u64,
+            summary: "PASS: answer recorded for ${card.id}. Press 'a' and explain it to the tutor.",
+            cases,
+            diagnostics: [],
+        }
+    }
+    cases.push(TestCaseResult { name: "answer written after ANSWER:", passed: false, detail: "no answer yet" })
+    let diag = Vec.new<str>()
+    diag.push("Do the hands-on steps in ~/convex-scratch, press 'e', and write your answer after ANSWER: (at least a sentence).")
+    TestRunResult {
+        ran: true,
+        ok: false,
+        passed: 0u64,
+        failed: 1u64,
+        refused: 0u64,
+        picked: 1u64,
+        summary: "NOT YET: no answer written after ANSWER:",
+        cases,
+        diagnostics: diag,
+    }
+}

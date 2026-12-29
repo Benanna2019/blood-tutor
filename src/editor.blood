@@ -1,0 +1,728 @@
+namespace blood_tutor;
+
+/// Outcome of handling one key event in the inline multi-line code editor.
+@derive(std.Eq, std.Show, Copy)
+pub enum EditorAction {
+    None,
+    Changed,
+    Save,
+    SaveAndTest,
+    Exit,
+}
+
+/// Multi-line inline code editor for .blood exercises inside the TUI.
+pub struct CodeEditor {
+    lines: Vec<str>,
+    row: u64 = 0u64,
+    col: u64 = 0u64,
+    scroll_y: u64 = 0u64,
+    dirty: bool = false,
+}
+
+priv fn ed_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= n || end <= start {
+        return ""
+    }
+    let hi = if end > n { n } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    b.push_str_range(s, start, hi - start)
+    b.into_str_lossy()
+}
+
+priv fn ed_leading_indent(line: str) -> str {
+    let n = line.len()
+    let i = 0u64
+    while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    ed_slice(line, 0u64, i)
+}
+
+priv fn ed_ctrl_matches(code: u32, letter: u32) -> bool {
+    let low = if code >= 'A' && code <= 'Z' { code + 32u32 } else { code }
+    if low == letter { return true }
+    if letter >= 'a' && letter <= 'z' && code == letter - 96u32 { return true }
+    false
+}
+
+/// Splits source text into editable lines (always at least one line).
+pub fn CodeEditor.from_text(text: str) -> CodeEditor {
+    let lines = Vec.new<str>()
+    let raw = std.text.lines(text)
+    let rn = raw.len()
+    for i in 0..rn {
+        lines.push(raw[i].clone())
+    }
+    if lines.len() == 0u64 {
+        lines.push("")
+    }
+    CodeEditor {
+        lines,
+        row: 0u64,
+        col: 0u64,
+        scroll_y: 0u64,
+        dirty: false,
+    }
+}
+
+/// Serializes all editor lines back into a .blood source string with trailing newline.
+pub fn CodeEditor.to_text(e: CodeEditor) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = e.lines.len()
+    for i in 0..n {
+        out.push_str(e.lines[i])
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Clamps cursor row and column to valid bounds.
+pub fn CodeEditor.clamp_cursor(mut e: CodeEditor) {
+    if e.lines.len() == 0u64 {
+        e.lines.push("")
+    }
+    let last_row = e.lines.len() - 1u64
+    if e.row > last_row {
+        e.row = last_row
+    }
+    let line_len = e.lines[e.row].len()
+    if e.col > line_len {
+        e.col = line_len
+    }
+}
+
+/// Adjusts scroll_y so cursor row stays visible inside a viewport of view_rows lines.
+pub fn CodeEditor.ensure_visible(mut e: CodeEditor, view_rows: u64) {
+    let vh = if view_rows == 0u64 { 1u64 } else { view_rows }
+    if e.row < e.scroll_y {
+        e.scroll_y = e.row
+    } else if e.row >= e.scroll_y + vh {
+        e.scroll_y = e.row - vh + 1u64
+    }
+}
+
+/// Inserts a UTF-8 string at the current cursor position on the active line.
+pub fn CodeEditor.insert_str(mut e: CodeEditor, ins: str) {
+    e.clamp_cursor()
+    let line = e.lines[e.row]
+    let left = ed_slice(line, 0u64, e.col)
+    let right = ed_slice(line, e.col, line.len())
+    e.lines[e.row] = "${left}${ins}${right}"
+    e.col = e.col + ins.len()
+    e.dirty = true
+}
+
+/// Inserts 4 spaces for Tab.
+pub fn CodeEditor.insert_tab(mut e: CodeEditor) {
+    e.insert_str("    ")
+}
+
+/// Splits the active line at cursor, preserving leading indentation on the new line.
+pub fn CodeEditor.insert_newline(mut e: CodeEditor) {
+    e.clamp_cursor()
+    let line = e.lines[e.row]
+    let left = ed_slice(line, 0u64, e.col)
+    let right = ed_slice(line, e.col, line.len())
+    let indent = ed_leading_indent(left)
+    let next_line = "${indent}${right}"
+    e.lines[e.row] = left
+    let new_lines = Vec.with_capacity<str>(e.lines.len() + 1u64)
+    let n = e.lines.len()
+    for i in 0..n {
+        new_lines.push(e.lines[i].clone())
+        if i == e.row {
+            new_lines.push(next_line.clone())
+        }
+    }
+    e.lines = new_lines
+    e.row = e.row + 1u64
+    e.col = indent.len()
+    e.dirty = true
+}
+
+/// Deletes the character before the cursor, or joins with the previous line at col 0.
+pub fn CodeEditor.backspace(mut e: CodeEditor) {
+    e.clamp_cursor()
+    if e.col > 0u64 {
+        let line = e.lines[e.row]
+        let prev = std.text.prev_grapheme(line, e.col)
+        let left = ed_slice(line, 0u64, prev)
+        let right = ed_slice(line, e.col, line.len())
+        e.lines[e.row] = "${left}${right}"
+        e.col = prev
+        e.dirty = true
+    } else if e.row > 0u64 {
+        let prev_row = e.row - 1u64
+        let prev_line = e.lines[prev_row]
+        let cur_line = e.lines[e.row]
+        let join_col = prev_line.len()
+        let merged = "${prev_line}${cur_line}"
+        let new_lines = Vec.with_capacity<str>(e.lines.len() - 1u64)
+        let n = e.lines.len()
+        for i in 0..n {
+            if i == prev_row {
+                new_lines.push(merged.clone())
+            } else if i != e.row {
+                new_lines.push(e.lines[i].clone())
+            }
+        }
+        e.lines = new_lines
+        e.row = prev_row
+        e.col = join_col
+        e.dirty = true
+    }
+}
+
+/// Deletes the character at the cursor, or joins the next line at end-of-line.
+pub fn CodeEditor.delete_forward(mut e: CodeEditor) {
+    e.clamp_cursor()
+    let line = e.lines[e.row]
+    if e.col < line.len() {
+        let next = std.text.next_grapheme(line, e.col)
+        let left = ed_slice(line, 0u64, e.col)
+        let right = ed_slice(line, next, line.len())
+        e.lines[e.row] = "${left}${right}"
+        e.dirty = true
+    } else if e.row + 1u64 < e.lines.len() {
+        let next_row = e.row + 1u64
+        let next_line = e.lines[next_row]
+        let merged = "${line}${next_line}"
+        let new_lines = Vec.with_capacity<str>(e.lines.len() - 1u64)
+        let n = e.lines.len()
+        for i in 0..n {
+            if i == e.row {
+                new_lines.push(merged.clone())
+            } else if i != next_row {
+                new_lines.push(e.lines[i].clone())
+            }
+        }
+        e.lines = new_lines
+        e.dirty = true
+    }
+}
+
+pub fn CodeEditor.move_left(mut e: CodeEditor) {
+    e.clamp_cursor()
+    if e.col > 0u64 {
+        e.col = std.text.prev_grapheme(e.lines[e.row], e.col)
+    } else if e.row > 0u64 {
+        e.row = e.row - 1u64
+        e.col = e.lines[e.row].len()
+    }
+}
+
+pub fn CodeEditor.move_right(mut e: CodeEditor) {
+    e.clamp_cursor()
+    let line = e.lines[e.row]
+    if e.col < line.len() {
+        e.col = std.text.next_grapheme(line, e.col)
+    } else if e.row + 1u64 < e.lines.len() {
+        e.row = e.row + 1u64
+        e.col = 0u64
+    }
+}
+
+pub fn CodeEditor.move_up(mut e: CodeEditor) {
+    if e.row > 0u64 {
+        e.row = e.row - 1u64
+        e.clamp_cursor()
+    }
+}
+
+pub fn CodeEditor.move_down(mut e: CodeEditor) {
+    if e.row + 1u64 < e.lines.len() {
+        e.row = e.row + 1u64
+        e.clamp_cursor()
+    }
+}
+
+pub fn CodeEditor.move_home(mut e: CodeEditor) {
+    e.col = 0u64
+}
+
+pub fn CodeEditor.move_end(mut e: CodeEditor) {
+    e.clamp_cursor()
+    e.col = e.lines[e.row].len()
+}
+
+/// Processes one terminal key press inside Edit mode.
+pub fn CodeEditor.handle_key(mut e: CodeEditor, code: u32, mods: u8) -> EditorAction {
+    let m = mods & tui.engine.KEY_MOD_MASK
+
+    if code == terminal.KEY_ESCAPE && m == 0u8 {
+        return EditorAction.Exit
+    }
+
+    // Ctrl shortcuts (both Kitty MOD_CTRL and legacy C0 control bytes)
+    let is_ctrl = (m & terminal.MOD_CTRL) != 0u8
+    if (is_ctrl && ed_ctrl_matches(code, 's')) || (m == 0u8 && code == 19u32) {
+        return EditorAction.Save
+    }
+    if (is_ctrl && (ed_ctrl_matches(code, 'r') || ed_ctrl_matches(code, 't')))
+        || (m == 0u8 && (code == 18u32 || code == 20u32)) {
+        return EditorAction.SaveAndTest
+    }
+    if (is_ctrl && ed_ctrl_matches(code, 'a')) || (m == 0u8 && code == 1u32) {
+        e.move_home()
+        return EditorAction.Changed
+    }
+    if (is_ctrl && ed_ctrl_matches(code, 'e')) || (m == 0u8 && code == 5u32) {
+        e.move_end()
+        return EditorAction.Changed
+    }
+
+    if code == terminal.KEY_LEFT {
+        e.move_left()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_RIGHT {
+        e.move_right()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_UP {
+        e.move_up()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_DOWN {
+        e.move_down()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_HOME {
+        e.move_home()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_END {
+        e.move_end()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_ENTER || code == 13u32 || code == 10u32 {
+        e.insert_newline()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_TAB || code == 9u32 {
+        e.insert_tab()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_BACKSPACE || code == 127u32 || code == 8u32 {
+        e.backspace()
+        return EditorAction.Changed
+    }
+    if code == terminal.KEY_DELETE {
+        e.delete_forward()
+        return EditorAction.Changed
+    }
+
+    // Printable scalar (allow Shift, reject Ctrl/Alt)
+    let non_shift = m & ~terminal.MOD_SHIFT
+    if code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !terminal.is_term_hazard(code)
+        && non_shift == 0u8 {
+        let ch = std.text.from_scalar(code)
+        e.insert_str(ch)
+        return EditorAction.Changed
+    }
+
+    EditorAction.None
+}
+
+/// Splits a line into (before_cursor, cursor_char, after_cursor) for highlighted rendering.
+pub fn split_line_at_cursor(line: str, col: u64) -> (str, str, str) {
+    let n = line.len()
+    let c = if col > n { n } else { col }
+    let before = ed_slice(line, 0u64, c)
+    if c >= n {
+        (before, " ", "")
+    } else {
+        let next = std.text.next_grapheme(line, c)
+        let cur = ed_slice(line, c, next)
+        let after = ed_slice(line, next, n)
+        (before, cur, after)
+    }
+}
+
+/// One soft-wrapped visual row belonging to a logical line.
+pub struct VisualLine {
+    logical_row: u64,
+    start_byte: u64,
+    end_byte: u64,
+    is_first: bool,
+    is_last: bool,
+    text: str,
+}
+
+/// Soft-wraps a single logical line into contiguous visual rows of at most max_cols cells.
+/// Never drops characters or spaces, so every cursor byte offset maps to an exact visual row.
+pub fn wrap_code_line(logical_row: u64, line: str, max_cols: u64) -> Vec<VisualLine> {
+    let limit = if max_cols < 8u64 { 8u64 } else { max_cols }
+    let out = Vec.new<VisualLine>()
+    let ln = line.len()
+    if ln == 0u64 {
+        out.push(VisualLine {
+            logical_row,
+            start_byte: 0u64,
+            end_byte: 0u64,
+            is_first: true,
+            is_last: true,
+            text: "",
+        })
+        return out
+    }
+    let pos = 0u64
+    let first = true
+    while pos < ln {
+        let p = pos
+        let cols = 0u64
+        while p < ln {
+            let next = std.text.next_grapheme(line, p)
+            if next <= p {
+                break
+            }
+            let gw = std.text.str_width(ed_slice(line, p, next))
+            let w = if gw == 0u64 { 1u64 } else { gw }
+            if cols > 0u64 && cols + w > limit {
+                break
+            }
+            cols = cols + w
+            p = next
+        }
+        if p <= pos {
+            let step = std.text.next_grapheme(line, pos)
+            p = if step > pos { step } else { ln }
+        }
+        let is_last = p >= ln
+        out.push(VisualLine {
+            logical_row,
+            start_byte: pos,
+            end_byte: p,
+            is_first: first,
+            is_last,
+            text: ed_slice(line, pos, p),
+        })
+        first = false
+        pos = p
+    }
+    out
+}
+
+/// Word-wraps a single logical Ask line into visual rows of at most max_cols cells.
+/// Breaks after the last space at or before the limit so words stay intact; the break space(s)
+/// stay at the end of the row they follow. A single word longer than the limit is hard-split.
+/// Rows are contiguous (end_byte of one == start_byte of the next) and never drop characters,
+/// so every cursor byte offset maps to exactly one visual row.
+pub fn wrap_ask_line(logical_row: u64, line: str, max_cols: u64) -> Vec<VisualLine> {
+    let limit = if max_cols < 8u64 { 8u64 } else { max_cols }
+    let out = Vec.new<VisualLine>()
+    let ln = line.len()
+    if ln == 0u64 {
+        out.push(VisualLine {
+            logical_row,
+            start_byte: 0u64,
+            end_byte: 0u64,
+            is_first: true,
+            is_last: true,
+            text: "",
+        })
+        return out
+    }
+    let pos = 0u64
+    let first = true
+    while pos < ln {
+        // Furthest grapheme boundary that fits within limit cells.
+        let p = pos
+        let cols = 0u64
+        while p < ln {
+            let next = std.text.next_grapheme(line, p)
+            if next <= p {
+                break
+            }
+            let gw = std.text.str_width(ed_slice(line, p, next))
+            let w = if gw == 0u64 { 1u64 } else { gw }
+            if cols > 0u64 && cols + w > limit {
+                break
+            }
+            cols = cols + w
+            p = next
+        }
+        if p <= pos {
+            let step = std.text.next_grapheme(line, pos)
+            p = if step > pos { step } else { ln }
+        }
+        let end = p
+        if p < ln {
+            // Overflow: break after the last space inside the fitting span, if any.
+            let brk = 0u64
+            let q = pos
+            while q < p {
+                if line.byte(q) == 32u8 {
+                    let r = q + 1u64
+                    while r < p && line.byte(r) == 32u8 {
+                        r = r + 1u64
+                    }
+                    if r > pos && r < ln {
+                        brk = r
+                    }
+                    q = r
+                } else {
+                    q = q + 1u64
+                }
+            }
+            // Only use the word break when it leaves real content (not just spaces) on this row.
+            if brk > pos {
+                let has_word = false
+                let k = pos
+                while k < brk {
+                    if line.byte(k) != 32u8 {
+                        has_word = true
+                    }
+                    k = k + 1u64
+                }
+                if has_word {
+                    end = brk
+                }
+            }
+        }
+        let is_last = end >= ln
+        out.push(VisualLine {
+            logical_row,
+            start_byte: pos,
+            end_byte: end,
+            is_first: first,
+            is_last,
+            text: ed_slice(line, pos, end),
+        })
+        first = false
+        pos = end
+    }
+    out
+}
+
+/// Builds all soft-wrapped visual lines for the editor and returns (visual_lines, cursor_visual_row).
+pub fn build_visual_lines(e: CodeEditor, max_cols: u64) -> (Vec<VisualLine>, u64) {
+    let out = Vec.new<VisualLine>()
+    let cur_vrow = 0u64
+    let n = e.lines.len()
+    for row in 0..n {
+        let chunks = wrap_code_line(row, e.lines[row], max_cols)
+        let cn = chunks.len()
+        for ci in 0..cn {
+            let vl = chunks[ci]
+            let vidx = out.len()
+            if row == e.row {
+                if (e.col >= vl.start_byte && e.col < vl.end_byte)
+                    || (vl.is_last && e.col >= vl.end_byte) {
+                    cur_vrow = vidx
+                }
+            }
+            out.push(VisualLine { logical_row: vl.logical_row, start_byte: vl.start_byte, end_byte: vl.end_byte, is_first: vl.is_first, is_last: vl.is_last, text: vl.text.clone() })
+        }
+    }
+    (out, cur_vrow)
+}
+
+/// Adjusts scroll_y in visual rows so cursor_vrow stays visible inside view_rows.
+pub fn CodeEditor.ensure_visual_visible(mut e: CodeEditor, cursor_vrow: u64, view_rows: u64) {
+    let vh = if view_rows == 0u64 { 1u64 } else { view_rows }
+    if cursor_vrow < e.scroll_y {
+        e.scroll_y = cursor_vrow
+    } else if cursor_vrow >= e.scroll_y + vh {
+        e.scroll_y = cursor_vrow - vh + 1u64
+    }
+}
+
+/// Outcome of handling one key event in the auto-expanding Ask input box.
+@derive(std.Eq, std.Show, Copy)
+pub enum AskAction {
+    None,
+    Changed,
+    Submit,
+    Cancel,
+}
+
+/// Auto-expanding, soft-wrapping multi-line Ask input for the Socratic Tutor pane.
+pub struct AskInput {
+    text: str = "",
+    col: u64 = 0u64,
+    scroll_y: u64 = 0u64,
+}
+
+pub fn AskInput.new() -> AskInput {
+    AskInput {}
+}
+
+pub fn AskInput.clear(mut a: AskInput) {
+    a.text = ""
+    a.col = 0u64
+    a.scroll_y = 0u64
+}
+
+pub fn AskInput.clamp_col(mut a: AskInput) {
+    let n = a.text.len()
+    if a.col > n {
+        a.col = n
+    }
+}
+
+pub fn AskInput.insert_str(mut a: AskInput, ins: str) {
+    a.clamp_col()
+    let left = ed_slice(a.text, 0u64, a.col)
+    let right = ed_slice(a.text, a.col, a.text.len())
+    a.text = "${left}${ins}${right}"
+    a.col = a.col + ins.len()
+}
+
+pub fn AskInput.backspace(mut a: AskInput) {
+    a.clamp_col()
+    if a.col > 0u64 {
+        let prev = std.text.prev_grapheme(a.text, a.col)
+        let left = ed_slice(a.text, 0u64, prev)
+        let right = ed_slice(a.text, a.col, a.text.len())
+        a.text = "${left}${right}"
+        a.col = prev
+    }
+}
+
+pub fn AskInput.delete_forward(mut a: AskInput) {
+    a.clamp_col()
+    if a.col < a.text.len() {
+        let next = std.text.next_grapheme(a.text, a.col)
+        let left = ed_slice(a.text, 0u64, a.col)
+        let right = ed_slice(a.text, next, a.text.len())
+        a.text = "${left}${right}"
+    }
+}
+
+/// Processes one key press in Ask mode (Enter submits, Ctrl-J inserts newline, Esc cancels).
+pub fn AskInput.handle_key(mut a: AskInput, code: u32, mods: u8) -> AskAction {
+    let m = mods & tui.engine.KEY_MOD_MASK
+    let is_ctrl = (m & terminal.MOD_CTRL) != 0u8
+
+    if code == terminal.KEY_ESCAPE && m == 0u8 {
+        return AskAction.Cancel
+    }
+    // Ctrl-J inserts an explicit newline
+    if (is_ctrl && ed_ctrl_matches(code, 'j')) || (m == 0u8 && code == 10u32) {
+        a.insert_str("\n")
+        return AskAction.Changed
+    }
+    if (code == terminal.KEY_ENTER || code == 13u32) && m == 0u8 {
+        return AskAction.Submit
+    }
+    if (is_ctrl && ed_ctrl_matches(code, 'a')) || (m == 0u8 && code == 1u32) || code == terminal.KEY_HOME {
+        a.col = 0u64
+        return AskAction.Changed
+    }
+    if (is_ctrl && ed_ctrl_matches(code, 'e')) || (m == 0u8 && code == 5u32) || code == terminal.KEY_END {
+        a.col = a.text.len()
+        return AskAction.Changed
+    }
+    if code == terminal.KEY_LEFT {
+        a.clamp_col()
+        if a.col > 0u64 {
+            a.col = std.text.prev_grapheme(a.text, a.col)
+        }
+        return AskAction.Changed
+    }
+    if code == terminal.KEY_RIGHT {
+        a.clamp_col()
+        if a.col < a.text.len() {
+            a.col = std.text.next_grapheme(a.text, a.col)
+        }
+        return AskAction.Changed
+    }
+    if code == terminal.KEY_BACKSPACE || code == 127u32 || code == 8u32 {
+        a.backspace()
+        return AskAction.Changed
+    }
+    if code == terminal.KEY_DELETE {
+        a.delete_forward()
+        return AskAction.Changed
+    }
+    let non_shift = m & ~terminal.MOD_SHIFT
+    if code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !terminal.is_term_hazard(code)
+        && non_shift == 0u8 {
+        a.insert_str(std.text.from_scalar(code))
+        return AskAction.Changed
+    }
+    AskAction.None
+}
+
+/// Wraps AskInput text into visual lines and returns (visual_lines, cursor_vrow, cursor_local_col, content_rows).
+/// Uses word-wrapping (breaks after spaces) so words are never split unless longer than the box.
+/// content_rows auto-expands from 1 up to 6 lines as the question grows.
+pub fn AskInput.wrapped_layout(a: AskInput, max_cols: u64) -> (Vec<VisualLine>, u64, u64, u64) {
+    let limit = if max_cols < 8u64 { 8u64 } else { max_cols }
+    let out = Vec.new<VisualLine>()
+    let cur_vrow = 0u64
+    let cur_local = 0u64
+    let n = a.text.len()
+    let clamped_col = if a.col > n { n } else { a.col }
+
+    // Split text on explicit '\n' preserving exact byte offsets
+    let seg_start = 0u64
+    let lrow = 0u64
+    let i = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_nl = !at_end && a.text.byte(i) == 10u8
+        if at_end || is_nl {
+            let seg = ed_slice(a.text, seg_start, i)
+            let chunks = wrap_ask_line(lrow, seg, limit)
+            let cn = chunks.len()
+            for ci in 0..cn {
+                let vl = chunks[ci]
+                let abs_start = seg_start + vl.start_byte
+                let abs_end = seg_start + vl.end_byte
+                let vidx = out.len()
+                let cursor_in_seg = clamped_col >= seg_start && clamped_col <= i
+                if cursor_in_seg {
+                    if (clamped_col >= abs_start && clamped_col < abs_end)
+                        || (vl.is_last && clamped_col == abs_end) {
+                        cur_vrow = vidx
+                        cur_local = clamped_col - abs_start
+                    }
+                }
+                out.push(VisualLine {
+                    logical_row: lrow,
+                    start_byte: abs_start,
+                    end_byte: abs_end,
+                    is_first: vl.is_first,
+                    is_last: vl.is_last,
+                    text: vl.text,
+                })
+            }
+            seg_start = i + 1u64
+            lrow = lrow + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if out.len() == 0u64 {
+        out.push(VisualLine {
+            logical_row: 0u64,
+            start_byte: 0u64,
+            end_byte: 0u64,
+            is_first: true,
+            is_last: true,
+            text: "",
+        })
+    }
+
+    let raw_rows = out.len()
+    let content_rows = if raw_rows < 1u64 { 1u64 } else if raw_rows > 6u64 { 6u64 } else { raw_rows }
+    (out, cur_vrow, cur_local, content_rows)
+}
+
+pub fn AskInput.ensure_visible(mut a: AskInput, cursor_vrow: u64, content_rows: u64) {
+    let vh = if content_rows == 0u64 { 1u64 } else { content_rows }
+    if cursor_vrow < a.scroll_y {
+        a.scroll_y = cursor_vrow
+    } else if cursor_vrow >= a.scroll_y + vh {
+        a.scroll_y = cursor_vrow - vh + 1u64
+    }
+}

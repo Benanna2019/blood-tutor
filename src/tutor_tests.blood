@@ -1,0 +1,628 @@
+namespace blood_tutor;
+
+test "default card deck has 13 unique cards" {
+    let cards = default_cards()
+    assert cards.len() == 13u64
+    assert cards[0].id == "01-functions-types"
+    assert cards[9].id == "10-concurrency-tasks"
+    assert cards[10].id == "11-trinkey-solid-color"
+    assert cards[12].id == "13-trinkey-moods"
+    assert is_trinkey_card(cards[10])
+    assert !is_trinkey_card(cards[0])
+    assert find_card_index(cards.view_of(), "04-errors-fails") is .Some(3u64)
+    assert find_card_index(cards.view_of(), "missing") is .None
+}
+
+test "parse_blood_test_json handles passing JSON" {
+    let raw = "{\"ok\":true,\"exit_code\":0,\"passed\":2,\"failed\":0,\"refused\":0,\"picked\":2,\"choices\":[{\"name\":\"card01.clamp bounds\",\"refusal\":\"\",\"observation\":{\"stop\":\"Complete\",\"detail\":\"\"}},{\"name\":\"card01.passing threshold\",\"refusal\":\"\",\"observation\":{\"stop\":\"Complete\",\"detail\":\"\"}}],\"refusals\":[]}"
+    let res = parse_blood_test_json(raw, "", 0)
+    assert res.ran
+    assert res.ok
+    assert res.passed == 2u64
+    assert res.failed == 0u64
+    assert res.cases.len() == 2u64
+    assert res.cases[0].passed
+    assert res.diagnostics.len() == 0u64
+}
+
+test "parse_blood_test_json handles compiler refusal" {
+    let raw = "{\"ok\":false,\"exit_code\":2,\"passed\":0,\"failed\":0,\"refused\":1,\"picked\":1,\"choices\":[{\"name\":\"card06.snapshot\",\"refusal\":\"[access] rejected use_after_move\",\"observation\":null}],\"refusals\":[{\"name\":\"card06.snapshot\",\"why\":\"[access] rejected use_after_move\"}]}"
+    let res = parse_blood_test_json(raw, "", 2)
+    assert res.ran
+    assert !res.ok
+    assert res.refused == 1u64
+    assert res.cases.len() == 1u64
+    assert !res.cases[0].passed
+    assert res.diagnostics.len() == 1u64
+}
+
+test "parse_blood_test_json handles empty or invalid output gracefully" {
+    let res = parse_blood_test_json("", "blood: command not found", 127)
+    assert res.ran
+    assert !res.ok
+    assert res.diagnostics.len() == 1u64
+}
+
+test "progress store records mastery and roundtrips JSON" {
+    let store = ProgressStore.empty()
+    assert store.mastered_count() == 0u64
+    store.record_run("01-functions-types", false, 1u64, 1u64)
+    assert !store.is_mastered("01-functions-types")
+    assert store.attempts_for("01-functions-types") == 1u64
+    store.record_run("01-functions-types", true, 2u64, 0u64)
+    assert store.is_mastered("01-functions-types")
+    assert store.attempts_for("01-functions-types") == 2u64
+    assert store.mastered_count() == 1u64
+
+    let encoded = encode_progress(store)
+    let decoded = decode_progress(encoded)?
+    assert decoded.mastered_count() == 1u64
+    assert decoded.is_mastered("01-functions-types")
+    assert decoded.attempts_for("01-functions-types") == 2u64
+}
+
+test "build_socratic_prompt includes card, code, and test output" {
+    let cards = default_cards()
+    let c = cards[0]
+    let tr = TestRunResult {
+        ran: true,
+        ok: false,
+        failed: 1u64,
+        summary: "FAIL: 0 passed, 1 failed",
+        diagnostics: ["assertion failed"],
+    }
+    let hist = Vec.new<DialogueTurn>()
+    hist.push(DialogueTurn { role: "tutor", text: "What does clamp do?" })
+    let prompt = build_socratic_prompt(c, c.starter_code, tr, hist.view_of(), "How do I write if?", false)
+    assert prompt.len() > 100u64
+    let hint_prompt = build_socratic_prompt(c, c.starter_code, tr, hist.view_of(), "", true)
+    assert hint_prompt.len() > 100u64
+}
+
+test "mastery_bar and elapsed formatting" {
+    assert mastery_bar(0u64, 10u64) == "[----------] 0/10 mastered"
+    assert mastery_bar(3u64, 10u64) == "[###-------] 3/10 mastered"
+    assert mastery_bar(10u64, 10u64) == "[##########] 10/10 mastered"
+    assert format_elapsed_s(0u64) == "0.0s"
+    assert format_elapsed_s(1450u64) == "1.4s"
+}
+
+test "inline CodeEditor insert, newline with indent, tab, backspace join, and cursor moves" {
+    let ed = CodeEditor.from_text("fn f() {\n    let x = 1\n}")
+    assert ed.lines.len() == 3u64
+    assert !ed.dirty
+
+    // Move to line 1 ("    let x = 1") end
+    ed.move_down()
+    ed.move_end()
+    assert ed.row == 1u64
+    assert ed.col == 13u64
+
+    // Enter preserves 4-space indentation
+    ed.insert_newline()
+    assert ed.lines.len() == 4u64
+    assert ed.row == 2u64
+    assert ed.col == 4u64
+    assert ed.lines[2] == "    "
+    assert ed.dirty
+
+    // Insert characters
+    ed.insert_str("x")
+    assert ed.lines[2] == "    x"
+    assert ed.col == 5u64
+
+    // Tab inserts 4 spaces
+    ed.insert_tab()
+    assert ed.lines[2] == "    x    "
+    assert ed.col == 9u64
+
+    // Backspace deletes char, then at col 0 joins with previous line
+    ed.move_home()
+    assert ed.col == 0u64
+    ed.backspace()
+    assert ed.lines.len() == 3u64
+    assert ed.row == 1u64
+    assert ed.col == 13u64
+    assert ed.lines[1] == "    let x = 1    x    "
+
+    // Ctrl-S / Ctrl-R / Esc key actions
+    assert ed.handle_key('s', terminal.MOD_CTRL) == EditorAction.Save
+    assert ed.handle_key('r', terminal.MOD_CTRL) == EditorAction.SaveAndTest
+    assert ed.handle_key(terminal.KEY_ESCAPE, 0u8) == EditorAction.Exit
+
+    // Save/load roundtrip via MemFs
+    provide { std.sys.MemFs } {
+        let cards = default_cards()
+        seed_workspace("/mem", cards.view_of())
+        let saved = save_card_code("/mem", cards[0], ed.to_text())
+        assert saved
+        let loaded = read_card_code("/mem", cards[0])
+        assert loaded == ed.to_text()
+    }
+}
+
+test "parse_claude_stream_line extracts deltas, assistant, result, errors, and plain text" {
+    let l1 = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Try checking \"}}}"
+    assert parse_claude_stream_line(l1) == StreamEvent.Delta { text: "Try checking " }
+
+    let l2 = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"bounds.\"}}"
+    assert parse_claude_stream_line(l2) == StreamEvent.Delta { text: "bounds." }
+
+    let l3 = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Full reply\"}]}}"
+    assert parse_claude_stream_line(l3) == StreamEvent.FinalText { text: "Full reply" }
+
+    let l4 = "{\"type\":\"result\",\"is_error\":false,\"result\":\"Done reply\"}"
+    assert parse_claude_stream_line(l4) == StreamEvent.FinalText { text: "Done reply" }
+
+    let l5 = "{\"type\":\"result\",\"is_error\":true,\"result\":\"Not logged in\"}"
+    assert parse_claude_stream_line(l5) == StreamEvent.ErrorText { text: "Not logged in" }
+
+    let l6 = "{\"type\":\"system\",\"subtype\":\"init\"}"
+    assert parse_claude_stream_line(l6) == StreamEvent.Ignore
+
+    let l7 = "plain fallback text"
+    assert parse_claude_stream_line(l7) == StreamEvent.Delta { text: "plain fallback text\n" }
+
+    let l8 = "{not valid json"
+    assert parse_claude_stream_line(l8) == StreamEvent.Ignore
+}
+
+test "drain_ndjson_lines handles multi-line bursts, shorter second lines, CRLF, and partial trailing chunks" {
+    let buf = std.bytes.Bytes.new()
+    // Exact crash regression: long line 1 followed by shorter line 2 and line 3 plus partial line 4
+    buf.push_str("{\"type\":\"system\",\"subtype\":\"hook_started\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n")
+    buf.push_str("{\"type\":\"system\",\"subtype\":\"init\"}\r\n")
+    buf.push_str("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello!\"}}}\n")
+    buf.push_str("{\"type\":\"partial")
+
+    let lines = drain_ndjson_lines(mut buf)
+    assert lines.len() == 3u64
+    assert parse_claude_stream_line(lines[0]) == StreamEvent.Ignore
+    assert parse_claude_stream_line(lines[1]) == StreamEvent.Ignore
+    assert parse_claude_stream_line(lines[2]) == StreamEvent.Delta { text: "Hello!" }
+
+    // Partial remainder stays in buf until newline arrives
+    buf.push_str("\"}\n")
+    let lines2 = drain_ndjson_lines(mut buf)
+    assert lines2.len() == 1u64
+    assert lines2[0] == "{\"type\":\"partial\"}"
+    assert buf.len() == 0u64
+}
+
+test "wrap_text_lines handles long streamed tutor replies cleanly" {
+    let long_reply = "In Blood, i64 is a signed 64-bit integer type that holds values from negative nine quintillion to positive nine quintillion."
+    let wrapped = wrap_text_lines(long_reply, 32u64)
+    assert wrapped.len() >= 3u64
+    let empty_wrapped = wrap_text_lines("", 32u64)
+    assert empty_wrapped.len() == 0u64
+}
+
+test "wrap_code_line and build_visual_lines map cursor across wrapped chunks and empty lines" {
+    // Empty line produces 1 visual row
+    let empty_v = wrap_code_line(0u64, "", 10u64)
+    assert empty_v.len() == 1u64
+    assert empty_v[0].is_first && empty_v[0].is_last
+
+    // Exact-width line (10 chars at max_cols=10) produces 1 visual row
+    let exact_v = wrap_code_line(0u64, "0123456789", 10u64)
+    assert exact_v.len() == 1u64
+    assert exact_v[0].text == "0123456789"
+
+    // 25-char line wrapped at 10 cols -> 3 visual rows (10 + 10 + 5)
+    let ed = CodeEditor.from_text("short\n0123456789abcdefghij12345\nend")
+    ed.row = 1u64
+    ed.col = 14u64 // inside 2nd wrapped chunk of line 1
+    let (vlines, cur_vrow) = build_visual_lines(ed, 10u64)
+    assert vlines.len() == 5u64
+    assert vlines[1].is_first && !vlines[1].is_last
+    assert !vlines[2].is_first && !vlines[2].is_last
+    assert !vlines[3].is_first && vlines[3].is_last
+    assert cur_vrow == 2u64
+
+    // Cursor at end-of-line maps to the last wrapped chunk of that line
+    ed.col = 25u64
+    let (_vlines2, cur_vrow2) = build_visual_lines(ed, 10u64)
+    assert cur_vrow2 == 3u64
+}
+
+test "AskInput wraps text, auto-expands height from 1 up to 6, and handles keys" {
+    let ask = AskInput.new()
+    let (v0, r0, c0, h0) = ask.wrapped_layout(12u64)
+    assert v0.len() == 1u64
+    assert r0 == 0u64 && c0 == 0u64 && h0 == 1u64
+
+    // Type a 30-char question at width 12 -> 3 visual lines, box expands to 3 content rows
+    ask.insert_str("Why does Blood need mut here??")
+    let (v1, r1, _c1, h1) = ask.wrapped_layout(12u64)
+    assert v1.len() == 3u64
+    assert r1 == 2u64
+    assert h1 == 3u64
+
+    // Add 5 explicit newlines via Ctrl-J -> total > 6 visual lines, height caps at 6
+    for _i in 0..5 {
+        assert ask.handle_key('j', terminal.MOD_CTRL) == AskAction.Changed
+    }
+    let (v2, r2, _c2, h2) = ask.wrapped_layout(12u64)
+    assert v2.len() == 8u64
+    assert r2 == 7u64
+    assert h2 == 6u64
+    ask.ensure_visible(r2, h2)
+    assert ask.scroll_y == 2u64
+
+    assert ask.handle_key(terminal.KEY_ENTER, 0u8) == AskAction.Submit
+    assert ask.handle_key(terminal.KEY_ESCAPE, 0u8) == AskAction.Cancel
+}
+
+test "tokenize_blood_line classifies keywords, types, functions, strings, numbers, and comments" {
+    let toks = tokenize_blood_line("pub fn clamp(x: i64) -> Vec<i64> { let s = \"hi\"; 42 } // note")
+    let has_kw = false
+    let has_fn = false
+    let has_type = false
+    let has_str = false
+    let has_num = false
+    let has_comment = false
+    let n = toks.len()
+    for i in 0..n {
+        let t = toks[i]
+        if t.kind == TokKind.Keyword && t.text == "pub" { has_kw = true }
+        if t.kind == TokKind.FuncName && t.text == "clamp" { has_fn = true }
+        if t.kind == TokKind.TypeName && t.text == "i64" { has_type = true }
+        if t.kind == TokKind.StringLit && t.text == "\"hi\"" { has_str = true }
+        if t.kind == TokKind.NumberLit && t.text == "42" { has_num = true }
+        if t.kind == TokKind.Comment && t.text == "// note" { has_comment = true }
+    }
+    assert has_kw && has_fn && has_type && has_str && has_num && has_comment
+}
+
+test "parse_markdown_lines and parse_inline_markdown handle headings, bullets, code fences, and unclosed streaming markers" {
+    let md = "## Blood Types\n- Use `i64` for **signed** *integers*\n```blood\nlet x: i64 = 7\n```\n**unclosed bold and `unclosed code"
+    let lines = parse_markdown_lines(md)
+    assert lines.len() == 4u64
+    assert lines[0].kind == MdLineKind.Heading && lines[0].text == "Blood Types"
+    assert lines[1].kind == MdLineKind.Bullet
+    assert lines[2].kind == MdLineKind.CodeBlock && lines[2].text == "let x: i64 = 7"
+    assert lines[3].kind == MdLineKind.Text
+
+    let spans = parse_inline_markdown(lines[1].text)
+    let saw_code = false
+    let saw_bold = false
+    let saw_italic = false
+    for i in 0..spans.len() {
+        if spans[i].kind == MdSpanKind.Code && spans[i].text == "i64" { saw_code = true }
+        if spans[i].kind == MdSpanKind.Bold && spans[i].text == "signed" { saw_bold = true }
+        if spans[i].kind == MdSpanKind.Italic && spans[i].text == "integers" { saw_italic = true }
+    }
+    assert saw_code && saw_bold && saw_italic
+
+    // Unclosed streaming markers degrade gracefully to plain text with zero panic
+    let partial = parse_inline_markdown(lines[3].text)
+    assert partial.len() >= 1u64
+    assert partial[0].kind == MdSpanKind.Plain
+}
+
+test "Ask box inner width matches the laid out pane geometry and pads rows" {
+    // Observed right pane outer widths: 120 cols -> 53, 90 -> 39, 80 -> 35, 200 -> 89.
+    // Inner text width is right outer minus 8 chrome cells, minus 1 reserved cursor cell.
+    assert ask_box_inner_width(120u64) == 44u64
+    assert ask_box_inner_width(90u64) == 30u64
+    assert ask_box_inner_width(80u64) == 26u64
+    assert ask_box_inner_width(200u64) == 80u64
+    assert ask_box_inner_width(10u64) == 8u64
+
+    assert pad_cells("abc", 6u64) == "abc   "
+    assert pad_cells("abcdef", 3u64) == "abcdef"
+
+    // A 180 char question wraps to 3 or more rows at the 120 col Ask width
+    let ask = AskInput.new()
+    ask.insert_str("Why does the compiler complain about mutability when I pass the vector into this helper function and how should I change the signature to fix it for the tests on this card and why?")
+    let (vl, _r, _c, rows) = ask.wrapped_layout(ask_box_inner_width(120u64))
+    assert vl.len() >= 3u64
+    assert rows >= 3u64
+    let joined = ""
+    for i in 0..vl.len() {
+        joined = "${joined}${vl[i].text}"
+    }
+    assert joined == ask.text
+}
+
+priv fn tt_join_rows(vl: Vec<VisualLine>) -> str {
+    let joined = ""
+    for i in 0..vl.len() {
+        joined = "${joined}${vl[i].text}"
+    }
+    joined
+}
+
+/// Checks that every cursor byte offset lands on the visual row that contains it, that the
+/// local column is the byte offset inside that row, and that no row is wider than limit cells.
+priv fn tt_check_cursor_everywhere(text: str, width: u64) -> bool {
+    let ask = AskInput.new()
+    ask.insert_str(text)
+    let limit = if width < 8u64 { 8u64 } else { width }
+    let ok = true
+    let c = 0u64
+    while c <= text.len() {
+        ask.col = c
+        let (vl, vrow, local, _rows) = ask.wrapped_layout(width)
+        if vrow >= vl.len() {
+            return false
+        }
+        let row = vl[vrow]
+        let inside = c >= row.start_byte && c < row.end_byte
+        let at_seg_end = row.is_last && c == row.end_byte
+        if !(inside || at_seg_end) {
+            ok = false
+        }
+        if local != c - row.start_byte {
+            ok = false
+        }
+        if c < text.len() && text.byte(c) == 10u8 && !row.is_last {
+            // Right before an explicit newline the cursor stays on that logical line's last row.
+            ok = false
+        }
+        c = c + 1u64
+    }
+    let (vl_all, _r, _l, _h) = ask.wrapped_layout(width)
+    for i in 0..vl_all.len() {
+        if std.text.str_width(vl_all[i].text) > limit {
+            ok = false
+        }
+        if i > 0u64 && vl_all[i].logical_row == vl_all[i - 1u64].logical_row {
+            if vl_all[i].start_byte != vl_all[i - 1u64].end_byte {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+test "AskInput word-wraps Ben's question with zero dropped characters and clean word breaks" {
+    let ben = "Ok, so now I am just going to type a question to see what happens here to the text box. It would seem that it still doesn't carry over all the letters which is fine"
+    let ask = AskInput.new()
+    ask.insert_str(ben)
+    let w = ask_box_inner_width(120u64)
+    assert w == 44u64
+    let (vl, vrow, local, rows) = ask.wrapped_layout(w)
+    assert vl.len() >= 3u64
+    assert rows >= 3u64 && rows <= 6u64
+    assert tt_join_rows(vl) == ben
+    // Cursor at the end sits after the last character of the last row.
+    assert vrow == vl.len() - 1u64
+    assert local == vl[vl.len() - 1u64].text.len()
+    for i in 0..vl.len() {
+        let t = vl[i].text
+        assert std.text.str_width(t) <= w
+        if i + 1u64 < vl.len() {
+            // Every soft break ends right after a space, and the next row starts a word.
+            assert t.len() > 0u64 && t.byte(t.len() - 1u64) == 32u8
+            let nxt = vl[i + 1u64].text
+            assert nxt.len() > 0u64 && nxt.byte(0u64) != 32u8
+        }
+        // No row ends or starts inside a word: split words would show up as a letter
+        // immediately followed by a letter across the boundary.
+        if i + 1u64 < vl.len() {
+            let nxt2 = vl[i + 1u64].text
+            let last_b = t.byte(t.len() - 1u64)
+            let first_b = nxt2.byte(0u64)
+            let last_letter = (last_b >= 65u8 && last_b <= 90u8) || (last_b >= 97u8 && last_b <= 122u8)
+            let first_letter = (first_b >= 65u8 && first_b <= 90u8) || (first_b >= 97u8 && first_b <= 122u8)
+            assert !(last_letter && first_letter)
+        }
+    }
+    // Same sentence at a narrower Ask width (80 col terminal) is still lossless and word-clean.
+    let w80 = ask_box_inner_width(80u64)
+    let (vl80, _r80, _l80, _h80) = ask.wrapped_layout(w80)
+    assert tt_join_rows(vl80) == ben
+    for i in 0..vl80.len() {
+        assert std.text.str_width(vl80[i].text) <= w80
+        if i + 1u64 < vl80.len() {
+            let t80 = vl80[i].text
+            assert t80.byte(t80.len() - 1u64) == 32u8
+        }
+    }
+    assert tt_check_cursor_everywhere(ben, w)
+    assert tt_check_cursor_everywhere(ben, w80)
+}
+
+test "AskInput word-wrap handles long words, runs of spaces, and explicit newlines" {
+    // A single word longer than the box falls back to a hard split and loses nothing.
+    let long = AskInput.new()
+    long.insert_str("see abcdefghijklmnopqrstuvwxyz0123456789 end")
+    let (lv, _lr, _lc, _lh) = long.wrapped_layout(12u64)
+    assert tt_join_rows(lv) == long.text
+    assert lv.len() >= 3u64
+    for i in 0..lv.len() {
+        assert std.text.str_width(lv[i].text) <= 12u64
+    }
+    assert tt_check_cursor_everywhere(long.text, 12u64)
+
+    // Runs of spaces stay attached to the row before the break.
+    let sp = AskInput.new()
+    sp.insert_str("alpha beta   gamma delta epsilon")
+    let (sv, _sr, _sc, _sh) = sp.wrapped_layout(12u64)
+    assert tt_join_rows(sv) == sp.text
+    assert tt_check_cursor_everywhere(sp.text, 12u64)
+
+    // Explicit newlines (Ctrl-J) split logical lines, including empty ones.
+    let nl = AskInput.new()
+    nl.insert_str("first line here\n\nsecond line follows after")
+    let (nv, _nr, _nc, _nh) = nl.wrapped_layout(14u64)
+    let rebuilt = ""
+    let prev_lrow = 0u64
+    for i in 0..nv.len() {
+        if i > 0u64 && nv[i].logical_row != prev_lrow {
+            rebuilt = "${rebuilt}\n"
+        }
+        rebuilt = "${rebuilt}${nv[i].text}"
+        prev_lrow = nv[i].logical_row
+    }
+    assert rebuilt == nl.text
+    assert tt_check_cursor_everywhere(nl.text, 14u64)
+
+    // Exact fit: a line exactly as wide as the box stays on one row.
+    let ex = AskInput.new()
+    ex.insert_str("abcd efghij")
+    let (ev, _er, _ec, _eh) = ex.wrapped_layout(11u64)
+    assert ev.len() == 1u64
+}
+
+test "AskInput cursor tracking at start, middle, after spaces, and on wrapped rows" {
+    let ask = AskInput.new()
+    ask.insert_str("Why does Blood need mut here??")
+    // Word wrap at 12: "Why does " / "Blood need " / "mut here??"
+    let (v, r, c, h) = ask.wrapped_layout(12u64)
+    assert v.len() == 3u64 && h == 3u64
+    assert v[0].text == "Why does " && v[1].text == "Blood need " && v[2].text == "mut here??"
+    assert r == 2u64 && c == 10u64
+
+    ask.col = 0u64
+    let (_a, r0, c0, _h0) = ask.wrapped_layout(12u64)
+    assert r0 == 0u64 && c0 == 0u64
+
+    // Right after the break space (start of "Blood") maps to the next row, column 0.
+    ask.col = 9u64
+    let (_b, r1, c1, _h1) = ask.wrapped_layout(12u64)
+    assert r1 == 1u64 && c1 == 0u64
+
+    // On the break space itself the cursor stays at the end of the row it follows.
+    ask.col = 8u64
+    let (_c2, r2, c2, _h2) = ask.wrapped_layout(12u64)
+    assert r2 == 0u64 && c2 == 8u64
+
+    // Middle of the second row.
+    ask.col = 12u64
+    let (_d, r3, c3, _h3) = ask.wrapped_layout(12u64)
+    assert r3 == 1u64 && c3 == 3u64
+
+    // Across an explicit newline: end of first logical line, then start of the next.
+    let nl = AskInput.new()
+    nl.insert_str("abc\ndef")
+    nl.col = 3u64
+    let (_e, r4, c4, _h4) = nl.wrapped_layout(20u64)
+    assert r4 == 0u64 && c4 == 3u64
+    nl.col = 4u64
+    let (_f, r5, c5, _h5) = nl.wrapped_layout(20u64)
+    assert r5 == 1u64 && c5 == 0u64
+    nl.col = 7u64
+    let (_g, r6, c6, _h6) = nl.wrapped_layout(20u64)
+    assert r6 == 1u64 && c6 == 3u64
+}
+
+test "version helpers, CLI version arguments, and 2.3.0 version string" {
+    assert APP_VERSION == "2.3.0"
+    assert version_text() == "blood-tutor 2.3.0"
+    assert version_status_text() == "blood-tutor v2.3.0 (Blood Socratic Tutor TUI)"
+    assert is_version_arg("version")
+    assert is_version_arg("-v")
+    assert is_version_arg("-V")
+    assert is_version_arg("--version")
+    assert !is_version_arg("--help")
+    assert !is_version_arg("versions")
+    assert !is_version_arg("")
+}
+
+test "trinkey frame parsing reads well formed lines and clamps brightness" {
+    match parse_trinkey_frame_line("TRINKEY_FRAME 40 0 8 0 0 0 1 2 3 255 4 5") {
+        .Some(f) => {
+            assert f.r0 == 40u8
+            assert f.b0 == 8u8
+            assert f.b2 == 3u8
+            assert f.r3 == 120u8
+        },
+        .None => assert false,
+    }
+    assert parse_trinkey_frame_line("TRINKEY_FRAME 1 2 3") is .None
+    assert parse_trinkey_frame_line("hello world") is .None
+    assert parse_trinkey_frame_line("TRINKEY_FRAME 1 2 x 4 5 6 7 8 9 10 11 12") is .None
+    let frames = parse_trinkey_frames("compiling\nTRINKEY_FRAME 1 0 0 0 0 0 0 0 0 0 0 0\nnoise\n  TRINKEY_FRAME 0 1 0 0 0 0 0 0 0 0 0 0  \n")
+    assert frames.len() == 2u64
+    assert frames[1].g0 == 1u8
+}
+
+test "trinkey plan text carries verdict, card kind, and frames" {
+    let frames = parse_trinkey_frames("TRINKEY_FRAME 5 6 7 5 6 7 5 6 7 5 6 7")
+    let plan = build_trinkey_plan(true, true, frames.view_of())
+    assert plan == "RESULT pass 1\nTRINKEY_FRAME 5 6 7 5 6 7 5 6 7 5 6 7\nEND\n"
+    let fail_plan = build_trinkey_plan(false, false, [])
+    assert fail_plan == "RESULT fail 0\nEND\n"
+    assert pixel_hex(40u8, 0u8, 8u8) == "#280008"
+}
+
+test "trinkey harness sources are present for all three Trinkey cards" {
+    let cards = default_cards()
+    assert trinkey_harness_source(cards[10]).contains("pick_color()")
+    assert trinkey_harness_source(cards[11]).contains("chase_frame(step)")
+    assert trinkey_harness_source(cards[12]).contains("Mood.Blood")
+    assert trinkey_harness_source(cards[0]).len() == 0u64
+    assert TRINKEY_BRIDGE_PY.contains("def session(port):")
+}
+
+test "convex track has 11 unique cards with notes and ANSWER markers" {
+    let cards = convex_cards()
+    assert cards.len() == 11
+    for i in 0..cards.len() {
+        let c = cards[i]
+        assert is_convex_card(c)
+        assert c.starter_code.contains("ANSWER:")
+        assert c.prompt.len() > 0
+        assert c.opening_question.len() > 0
+        for j in 0..i {
+            assert cards[j].id != c.id
+        }
+    }
+    let blood = default_cards()
+    for b in blood {
+        assert !is_convex_card(b)
+    }
+}
+
+test "topic selection picks the right deck and rejects unknown topics" {
+    assert cards_for_topic("convex").len() == 11
+    assert cards_for_topic("blood").len() == 13
+    assert cards_for_topic("").len() == 13
+    assert normalize_topic("convex") == "convex"
+    assert normalize_topic("blood") == "blood"
+    assert normalize_topic("rust") == ""
+    assert find_card_index(convex_cards().view_of(), "convex-05-indexes") is .Some(4u64)
+}
+
+test "convex notes check passes only after a real answer is written" {
+    let cards = convex_cards()
+    let card = cards[1]
+    let before = check_convex_notes(card, card.starter_code)
+    assert !before.ok
+    let short = check_convex_notes(card, "ANSWER:
+nope")
+    assert !short.ok
+    let answered = check_convex_notes(card, "ANSWER:
+(write your answer here)
+The schema rejects documents that do not match the declared validators.")
+    assert answered.ok
+    assert answered.passed == 1
+    let missing = check_convex_notes(card, "no marker here")
+    assert !missing.ok
+}
+
+test "socratic prompt switches to Convex wording on Convex cards" {
+    let card = convex_cards()[0]
+    let history: Vec<DialogueTurn> = []
+    let p = build_socratic_prompt(card, "ANSWER:", TestRunResult.not_run(), history.view_of(), "what is convex?", false)
+    assert p.contains("Socratic Convex tutor")
+    assert p.contains("Learner says: what is convex?")
+    let b = default_cards()[0]
+    let pb = build_socratic_prompt(b, "", TestRunResult.not_run(), history.view_of(), "hi", false)
+    assert pb.contains("Blood programming language")
+}
+
+test "deck helpers label Convex and Blood decks and count mastery per deck" {
+    let c = convex_cards()[0]
+    let b = default_cards()[0]
+    assert deck_title(c) == "CONVEX SOCRATIC TUTOR"
+    assert deck_title(b) == "BLOOD SOCRATIC TUTOR"
+    assert code_pane_label(c) == "NOTES"
+    assert code_pane_label(b) == "CODE"
+    let prog = ProgressStore.empty()
+    prog.record_run(b.id, true, 1, 0)
+    assert mastered_in_deck(prog, default_cards().view_of()) == 1
+    assert mastered_in_deck(prog, convex_cards().view_of()) == 0
+}

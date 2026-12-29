@@ -1,0 +1,592 @@
+namespace blood_tutor;
+
+/// One 4-pixel LED frame parsed from a "TRINKEY_FRAME r0 g0 b0 ... r3 g3 b3" line.
+@derive(std.Eq, std.Show, Copy)
+pub struct TrinkeyFrame {
+    r0: u8 = 0u8,
+    g0: u8 = 0u8,
+    b0: u8 = 0u8,
+    r1: u8 = 0u8,
+    g1: u8 = 0u8,
+    b1: u8 = 0u8,
+    r2: u8 = 0u8,
+    g2: u8 = 0u8,
+    b2: u8 = 0u8,
+    r3: u8 = 0u8,
+    g3: u8 = 0u8,
+    b3: u8 = 0u8,
+}
+
+/// Maximum channel value sent to the LEDs so they stay comfortable to look at.
+pub const TRINKEY_MAX_CHANNEL: u64 = 120u64
+
+/// Largest number of frames replayed on the stick from one run.
+pub const TRINKEY_MAX_FRAMES: u64 = 32u64
+
+pub const TRINKEY_TRACK: str = "Trinkey LED Hardware"
+
+/// Python serial bridge embedded in the binary and written to the tutor home on launch.
+pub const TRINKEY_BRIDGE_PY: str = """
+# python3
+# blood-tutor Trinkey M0 serial bridge (v2.2.0).
+# Talks to the LispNYC uLisp firmware on the Adafruit NeoPixel Trinkey M0.
+# Usage:
+#   trinkey_bridge.py session PORT   spin blue while stdin stays open; when a plan
+#                                    arrives on stdin (RESULT line, FRAME lines, END),
+#                                    play it and exit. EOF on stdin exits at once.
+#   trinkey_bridge.py show PORT R G B   light all 4 LEDs with one color and exit.
+# The port is always closed in a finally block, reads and writes have timeouts,
+# and a hard watchdog exits the process if anything stalls, so the port is never left locked.
+import os, sys, time, select, termios, signal, fcntl, threading
+
+MAX_CHANNEL = 120
+BLUE = (0, 8, 36)
+SPIN_BLUE = (0, 16, 72)
+BLOOD_RED = (45, 0, 4)
+WATCHDOG_S = 90.0
+
+def watchdog():
+    time.sleep(WATCHDOG_S)
+    os._exit(3)
+
+def clamp(v):
+    try:
+        n = int(v)
+    except Exception:
+        n = 0
+    if n < 0:
+        return 0
+    if n > MAX_CHANNEL:
+        return MAX_CHANNEL
+    return n
+
+def open_port(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        pass
+    a = termios.tcgetattr(fd)
+    a[0] = 0
+    a[1] = 0
+    a[3] = 0
+    a[2] = (a[2] & ~termios.CSIZE) | termios.CS8 | termios.CREAD | termios.CLOCAL
+    a[2] &= ~(termios.PARENB | termios.CSTOPB)
+    a[4] = termios.B9600
+    a[5] = termios.B9600
+    a[6][termios.VMIN] = 0
+    a[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+def write_all(fd, data):
+    sent = 0
+    retries = 0
+    while sent < len(data):
+        try:
+            n = os.write(fd, data[sent:])
+            if n > 0:
+                sent += n
+                retries = 0
+                continue
+        except (BlockingIOError, InterruptedError):
+            pass
+        retries += 1
+        if retries > 100:
+            raise OSError("serial write timed out")
+        time.sleep(0.002)
+
+def read_reply(fd, wait_ms):
+    buf = b""
+    deadline = time.monotonic() + wait_ms / 1000.0
+    while len(buf) < 2048:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            break
+        try:
+            chunk = os.read(fd, 512)
+        except (BlockingIOError, InterruptedError):
+            continue
+        if not chunk:
+            break
+        buf += chunk
+        if buf.endswith(b"> "):
+            break
+        deadline = time.monotonic() + 0.035
+    return buf
+
+def send(fd, cmd, wait_ms):
+    write_all(fd, cmd.encode("ascii"))
+    return read_reply(fd, wait_ms)
+
+def handshake(fd):
+    probe = send(fd, "\\r\\n", 200)
+    if b"> " not in probe:
+        send(fd, "~\\r\\n", 450)
+        probe = send(fd, "\\r\\n", 250)
+    send(fd, "(pixels-begin)\\r\\n", 200)
+
+def packed(c):
+    return clamp(c[0]) * 65536 + clamp(c[1]) * 256 + clamp(c[2])
+
+def show(fd, pixels):
+    cmd = "(pixels " + " ".join(str(packed(p)) for p in pixels) + ")\\r\\n"
+    send(fd, cmd, 160)
+
+def spin_frame(step):
+    active = step % 4
+    return [SPIN_BLUE if i == active else (0, 0, 0) for i in range(4)]
+
+def parse_plan(text):
+    passed = False
+    trinkey = False
+    frames = []
+    for raw in text.splitlines():
+        parts = raw.split()
+        if not parts:
+            continue
+        if parts[0] == "RESULT" and len(parts) >= 3:
+            passed = parts[1] == "pass"
+            trinkey = parts[2] == "1"
+        elif parts[0] == "TRINKEY_FRAME" and len(parts) >= 13 and len(frames) < 32:
+            vals = [clamp(x) for x in parts[1:13]]
+            frames.append([tuple(vals[i * 3:i * 3 + 3]) for i in range(4)])
+    return passed, trinkey, frames
+
+def pulse_blood(fd):
+    for r in (12, 30, 55, 30, 12):
+        show(fd, [(r, 0, max(1, r // 10))] * 4)
+        time.sleep(0.09)
+
+def play_plan(fd, passed, trinkey, frames):
+    if trinkey and frames:
+        if passed:
+            pulse_blood(fd)
+        for f in frames:
+            show(fd, f)
+            time.sleep(0.09)
+        if not passed:
+            time.sleep(0.5)
+            show(fd, [BLUE] * 4)
+        return
+    if passed:
+        show(fd, [BLOOD_RED] * 4)
+    else:
+        show(fd, [BLUE] * 4)
+
+class Stdin:
+    def __init__(self):
+        self.buf = b""
+        self.eof = False
+    def poll(self, timeout):
+        if self.eof:
+            time.sleep(timeout)
+            return
+        r, _, _ = select.select([0], [], [], timeout)
+        if r:
+            try:
+                chunk = os.read(0, 4096)
+            except (BlockingIOError, InterruptedError):
+                return
+            if not chunk:
+                self.eof = True
+            else:
+                self.buf += chunk
+
+def session(port):
+    fd = open_port(port)
+    try:
+        handshake(fd)
+        stdin = Stdin()
+        step = 0
+        show(fd, spin_frame(step))
+        while True:
+            stdin.poll(0.11)
+            if b"END" in stdin.buf.split(b"\\n") or stdin.eof:
+                break
+            step += 1
+            show(fd, spin_frame(step))
+        if stdin.eof and b"END" not in stdin.buf:
+            return 0
+        # Drain any trailing bytes briefly.
+        end_wait = time.monotonic() + 0.5
+        while not stdin.eof and time.monotonic() < end_wait:
+            stdin.poll(0.05)
+        passed, trinkey, frames = parse_plan(stdin.buf.decode("ascii", "replace"))
+        play_plan(fd, passed, trinkey, frames)
+        return 0
+    finally:
+        os.close(fd)
+
+def show_once(port, r, g, b):
+    fd = open_port(port)
+    try:
+        handshake(fd)
+        show(fd, [(clamp(r), clamp(g), clamp(b))] * 4)
+        return 0
+    finally:
+        os.close(fd)
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    threading.Thread(target=watchdog, daemon=True).start()
+    args = sys.argv[1:]
+    try:
+        if len(args) >= 2 and args[0] == "session":
+            return session(args[1])
+        if len(args) >= 5 and args[0] == "show":
+            return show_once(args[1], args[2], args[3], args[4])
+        sys.stderr.write("usage: trinkey_bridge.py session PORT | show PORT R G B\\n")
+        return 2
+    except SystemExit:
+        raise
+    except Exception as e:
+        sys.stderr.write("trinkey bridge error: %s\\n" % e)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+/// True for cards in the Trinkey LED Hardware module.
+pub fn is_trinkey_card(card: Card) -> bool {
+    card.track == TRINKEY_TRACK
+}
+
+priv fn clamp_channel(v: u64) -> u8 {
+    if v > TRINKEY_MAX_CHANNEL { TRINKEY_MAX_CHANNEL.to_u8() } else { v.to_u8() }
+}
+
+priv fn parse_channel(tok: str) -> Option<u8> {
+    let parsed = try {
+        std.num.parse_u64(tok)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(clamp_channel(parsed))
+}
+
+/// Parses one output line into a frame when it is a well formed TRINKEY_FRAME line.
+pub fn parse_trinkey_frame_line(line: str) -> Option<TrinkeyFrame> {
+    let parts = std.text.split_whitespace(std.text.trim(line))
+    if parts.len() != 13u64 || parts[0] != "TRINKEY_FRAME" {
+        return .None
+    }
+    let v = Vec.new<u8>()
+    for i in 1u64..13u64 {
+        match parse_channel(parts[i]) {
+            .Some(c) => v.push(c),
+            .None => return .None,
+        }
+    }
+    .Some(TrinkeyFrame {
+        r0: v[0], g0: v[1], b0: v[2],
+        r1: v[3], g1: v[4], b1: v[5],
+        r2: v[6], g2: v[7], b2: v[8],
+        r3: v[9], g3: v[10], b3: v[11],
+    })
+}
+
+/// Collects every TRINKEY_FRAME line from program output (up to TRINKEY_MAX_FRAMES).
+pub fn parse_trinkey_frames(output: str) -> Vec<TrinkeyFrame> {
+    let frames = Vec.new<TrinkeyFrame>()
+    let lines = std.text.lines(output)
+    let n = lines.len()
+    for i in 0..n {
+        if frames.len() >= TRINKEY_MAX_FRAMES {
+            break
+        }
+        match parse_trinkey_frame_line(lines[i]) {
+            .Some(f) => frames.push(f),
+            .None => (),
+        }
+    }
+    frames
+}
+
+pub fn frame_line(f: TrinkeyFrame) -> str {
+    "TRINKEY_FRAME ${f.r0} ${f.g0} ${f.b0} ${f.r1} ${f.g1} ${f.b1} ${f.r2} ${f.g2} ${f.b2} ${f.r3} ${f.g3} ${f.b3}"
+}
+
+/// Plan text handed to the bridge on stdin: RESULT line, FRAME lines, END.
+pub fn build_trinkey_plan(passed: bool, trinkey_card: bool, frames: [TrinkeyFrame]) -> str {
+    let out = std.bytes.Bytes.new()
+    let verdict = if passed { "pass" } else { "fail" }
+    let kind = if trinkey_card { "1" } else { "0" }
+    out.push_str("RESULT ${verdict} ${kind}\n")
+    let n = frames.len()
+    for i in 0..n {
+        out.push_str(frame_line(frames[i]))
+        out.push_str("\n")
+    }
+    out.push_str("END\n")
+    out.into_str_lossy()
+}
+
+priv fn hex2(v: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (v / 16u8).to_u64()
+    let lo = (v % 16u8).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str_range(digits, hi, 1u64)
+    out.push_str_range(digits, lo, 1u64)
+    out.into_str_lossy()
+}
+
+/// Plain text preview of one pixel, like "#280004".
+pub fn pixel_hex(r: u8, g: u8, b: u8) -> str {
+    let a = hex2(r)
+    let b2 = hex2(g)
+    let c = hex2(b)
+    "#${a}${b2}${c}"
+}
+
+/// Boosts a channel for the terminal swatch so dim LED values stay visible on screen.
+pub fn preview_channel(v: u8) -> u8 {
+    if v == 0u8 {
+        return 0u8
+    }
+    let boosted = v.to_u64() * 3u64 + 40u64
+    if boosted > 255u64 { 255u8 } else { boosted.to_u8() }
+}
+
+pub fn preview_color(r: u8, g: u8, b: u8) -> tui.Color {
+    if r == 0u8 && g == 0u8 && b == 0u8 {
+        return tui.Color.hex(0x1A1A1Au32)
+    }
+    let rr = preview_channel(r).to_u32()
+    let gg = preview_channel(g).to_u32()
+    let bb = preview_channel(b).to_u32()
+    tui.Color.hex(rr * 65536u32 + gg * 256u32 + bb)
+}
+
+/// Picks the Trinkey serial port: BLOOD_TUTOR_TRINKEY_PORT override, else /dev/cu.usbmodem101,
+/// else the first /dev/cu.usbmodem* device. Returns "" when no Trinkey is connected.
+pub fn detect_trinkey_port() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("BLOOD_TUTOR_TRINKEY") {
+        .Some(v) => {
+            if v == "0" || v == "off" {
+                return ""
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("BLOOD_TUTOR_TRINKEY_PORT") {
+        .Some(p) => {
+            let ok = try {
+                let _ = std.sys.Fs.lstat(p)?
+                true
+            } catch {
+                _ => false,
+            }
+            return if ok { p } else { "" }
+        },
+        .None => (),
+    }
+    let preferred = "/dev/cu.usbmodem101"
+    let has_preferred = try {
+        let _ = std.sys.Fs.lstat(preferred)?
+        true
+    } catch {
+        _ => false,
+    }
+    if has_preferred {
+        return preferred
+    }
+    let entries = try {
+        std.sys.Fs.list("/dev")?
+    } catch {
+        _ => return "",
+    }
+    let n = entries.len()
+    for i in 0..n {
+        let name = entries[i].name
+        if name.starts_with("cu.usbmodem") {
+            return "/dev/${name}"
+        }
+    }
+    ""
+}
+
+pub fn bridge_script_path(home_dir: str) -> str {
+    "${home_dir}/trinkey_bridge.py"
+}
+
+/// Writes the embedded bridge script into the tutor home (only when missing or changed).
+pub fn ensure_bridge_script(home_dir: str) -> bool needs { std.sys.Fs } {
+    let path = bridge_script_path(home_dir)
+    let current = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => "",
+    }
+    if current == TRINKEY_BRIDGE_PY {
+        return true
+    }
+    try {
+        std.sys.write_text(path, TRINKEY_BRIDGE_PY)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn spawn_bridge(home_dir: str, args: [str], piped_stdin: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv = Vec.new<str>()
+    argv.push(bridge_script_path(home_dir))
+    let n = args.len()
+    for i in 0..n {
+        argv.push(args[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program: "python3",
+        args: argv,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 80_000_000_000u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: if piped_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        detached: false,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+/// Starts the background blue spin session on the Trinkey. None when it cannot start.
+pub fn start_trinkey_session(home_dir: str, port: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    if port.len() == 0u64 {
+        return .None
+    }
+    if !ensure_bridge_script(home_dir) {
+        return .None
+    }
+    try {
+        let c = spawn_bridge(home_dir, ["session", port.clone()], true)?
+        .Some(move c)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Sends the result plan to a running spin session and closes its stdin.
+pub fn finish_trinkey_session(mut child: std.sys.IoChild, plan: str) needs { std.sys.Process } {
+    try {
+        child.write_all(std.bytes.of_str(plan))?
+    } catch {
+        _ => (),
+    }
+    std.sys.IoChild.close_stdin(mut child)
+}
+
+/// Runs the hidden LED harness (src/show.blood) of a Trinkey card and returns its frames.
+pub fn run_trinkey_harness(home_dir: str, card: Card) -> Vec<TrinkeyFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_trinkey_card(card) {
+        return Vec.new<TrinkeyFrame>()
+    }
+    let blood_bin = resolve_blood_bin()
+    let entry = "${card.pkg_name}.main"
+    let cmd = std.sys.Command {
+        program: blood_bin,
+        args: ["run", entry],
+        cwd: card_dir_path(home_dir, card),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => return Vec.new<TrinkeyFrame>(),
+    }
+    parse_trinkey_frames(out.stdout)
+}
+
+/// Hidden harness source for each Trinkey card. Lives in src/show.blood next to the card file.
+pub fn trinkey_harness_source(card: Card) -> str {
+    if card.pkg_name == "trinkey01" {
+        return "namespace trinkey01;\n\n// Hidden LED harness used by blood-tutor. Edit trinkey01.blood, not this file.\npriv fn clamp_led(v: u8) -> u8 {\n    if v > 120u8 { 120u8 } else { v }\n}\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    let c = pick_color()\n    let r = clamp_led(c.r)\n    let g = clamp_led(c.g)\n    let b = clamp_led(c.b)\n    try {\n        std.sys.Stdio.write_out(\"TRINKEY_FRAME $${r} $${g} $${b} $${r} $${g} $${b} $${r} $${g} $${b} $${r} $${g} $${b}\\n\")?\n    } catch {\n        _ => return 1u8,\n    }\n    0u8\n}\n"
+    }
+    if card.pkg_name == "trinkey02" {
+        return "namespace trinkey02;\n\n// Hidden LED harness used by blood-tutor. Edit trinkey02.blood, not this file.\npriv fn clamp_led(v: u8) -> u8 {\n    if v > 120u8 { 120u8 } else { v }\n}\n\npriv fn px(c: Rgb) -> str {\n    let r = clamp_led(c.r)\n    let g = clamp_led(c.g)\n    let b = clamp_led(c.b)\n    \"$${r} $${g} $${b}\"\n}\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    for step in 0u64..16u64 {\n        let f = chase_frame(step)\n        let line = \"TRINKEY_FRAME $${px(f.p0)} $${px(f.p1)} $${px(f.p2)} $${px(f.p3)}\\n\"\n        try {\n            std.sys.Stdio.write_out(line)?\n        } catch {\n            _ => return 1u8,\n        }\n    }\n    0u8\n}\n"
+    }
+    if card.pkg_name == "trinkey03" {
+        return "namespace trinkey03;\n\n// Hidden LED harness used by blood-tutor. Edit trinkey03.blood, not this file.\npriv fn clamp_led(v: u8) -> u8 {\n    if v > 120u8 { 120u8 } else { v }\n}\n\npriv fn px(c: Rgb) -> str {\n    let r = clamp_led(c.r)\n    let g = clamp_led(c.g)\n    let b = clamp_led(c.b)\n    \"$${r} $${g} $${b}\"\n}\n\npriv fn emit(f: Frame4) -> bool needs { std.sys.Stdio } {\n    let line = \"TRINKEY_FRAME $${px(f.p0)} $${px(f.p1)} $${px(f.p2)} $${px(f.p3)}\\n\"\n    try {\n        std.sys.Stdio.write_out(line)?\n        true\n    } catch {\n        _ => false,\n    }\n}\n\npub fn main() -> u8 needs { std.sys.Stdio } {\n    for _round in 0u64..2u64 {\n        if !emit(mood_frame(Mood.Calm)) { return 1u8 }\n        if !emit(mood_frame(Mood.Focus)) { return 1u8 }\n        if !emit(mood_frame(Mood.Alert)) { return 1u8 }\n        if !emit(mood_frame(Mood.Blood)) { return 1u8 }\n    }\n    0u8\n}\n"
+    }
+    ""
+}
+
+/// Writes or refreshes src/show.blood for Trinkey cards.
+pub fn seed_trinkey_harness(home_dir: str, card: Card) needs { std.sys.Fs } {
+    let body = trinkey_harness_source(card)
+    if body.len() == 0u64 {
+        return
+    }
+    let path = "${card_dir_path(home_dir, card)}/src/show.blood"
+    let current = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => "",
+    }
+    if current != body {
+        try {
+            std.sys.write_text(path, body)?
+        } catch {
+            _ => (),
+        }
+    }
+}
+
+/// CLI helper: blood-tutor --trinkey-send R G B lights all 4 LEDs once.
+pub fn trinkey_send_cli(home_dir: str, r: str, g: str, b: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let port = detect_trinkey_port()
+    if port.len() == 0u64 {
+        write_line("(no Trinkey detected, showing terminal preview)")
+        return 0u8
+    }
+    if !ensure_bridge_script(home_dir) {
+        write_line("Could not write the Trinkey bridge script.")
+        return 1u8
+    }
+    let child = try {
+        spawn_bridge(home_dir, ["show", port.clone(), r.clone(), g.clone(), b.clone()], false)?
+    } catch {
+        _ => {
+            write_line("Could not start python3 for the Trinkey bridge.")
+            return 1u8
+        },
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        _ => {
+            write_line("Trinkey bridge did not finish cleanly.")
+            return 1u8
+        },
+    }
+    let ok = out.status is .Code { code: 0u8 }
+    if ok {
+        write_line("Sent color (${r}, ${g}, ${b}) to Trinkey on ${port}.")
+        0u8
+    } else {
+        let err = std.text.trim(out.stderr)
+        write_line("Trinkey bridge error on ${port}: ${err}")
+        1u8
+    }
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${text}\n")?
+    } catch {
+        _ => (),
+    }
+}

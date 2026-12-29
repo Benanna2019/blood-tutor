@@ -69,6 +69,8 @@ say "Using $("$BLOOD" --version)"
 # 3. Build blood-tutor with the pinned compiler.
 say "Building blood-tutor..."
 cd "$REPO_DIR"
+# Fetch the locked dependencies (pkg/tui, pkg/terminal, ...) on a fresh clone.
+"$BLOOD" pkg fetch
 "$BLOOD" build blood_tutor.main -o "$REPO_DIR/blood_tutor"
 
 # 4. Install to the prefix.
